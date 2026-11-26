@@ -1,11 +1,14 @@
+from typing import Optional
+
 from cirro_api_client import CirroApiClient
 
 from cirro.auth import get_auth_info_from_config
 from cirro.auth.base import AuthInfo
+from cirro.clients.live import LiveClient, token_getter_from_auth
 from cirro.config import AppConfig
 from cirro.services import FileService, DatasetService, ProjectService, ProcessService, ExecutionService, \
     MetricsService, MetadataService, BillingService, ReferenceService, UserService, ComputeEnvironmentService, \
-    ShareService, SheetService, WorkspaceService, DashboardService
+    ShareService, SheetService, WorkspaceService, DashboardService, EventsService
 
 
 class CirroApi:
@@ -43,9 +46,10 @@ class CirroApi:
         if not auth_info:
             auth_info = get_auth_info_from_config(self._configuration, auth_io=None)
 
+        auth_method = auth_info.get_auth_method()
         self._api_client = CirroApiClient(
             base_url=self._configuration.rest_endpoint,
-            auth_method=auth_info.get_auth_method(),
+            auth_method=auth_method,
             client_name=user_agent,
             package_name='cirro'
         )
@@ -68,6 +72,8 @@ class CirroApi:
         self._users_service = UserService(self._api_client)
         self._workspace_service = WorkspaceService(self._api_client)
         self._dashboard_service = DashboardService(self._api_client)
+        self._events_service = EventsService(self._api_client,
+                                             live_client=_build_live_client(self._configuration, auth_method))
 
     @property
     def datasets(self) -> DatasetService:
@@ -82,6 +88,13 @@ class CirroApi:
         Create, list, delete, and modify Projects
         """
         return self._project_service
+
+    @property
+    def events(self) -> EventsService:
+        """
+        Receive real-time updates about changes within a project
+        """
+        return self._events_service
 
     @property
     def processes(self) -> ProcessService:
@@ -187,3 +200,10 @@ class CirroApi:
         Gets the configuration of the instance
         """
         return self._configuration
+
+
+def _build_live_client(configuration: AppConfig, auth_method) -> Optional[LiveClient]:
+    token_getter = token_getter_from_auth(auth_method)
+    if not configuration.live_endpoint or not token_getter:
+        return None
+    return LiveClient(endpoint=configuration.live_endpoint, token_getter=token_getter)

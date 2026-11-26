@@ -114,5 +114,6 @@ class AppConfig:
             self.references_bucket = info['referencesBucket']
             self.resources_bucket = info['resourcesBucket']
             self.region = info['region']
+            self.live_endpoint = info.get('liveEndpoint')
         except RequestException:
             raise RuntimeError(f'Failed connecting to {self.base_url}, please check your configuration')

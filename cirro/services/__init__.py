@@ -2,6 +2,7 @@ from .billing import BillingService
 from .compute_environment import ComputeEnvironmentService
 from .dashboard import DashboardService
 from .dataset import DatasetService
+from .events import EventsService
 from .execution import ExecutionService
 from .file import FileService
 from .metadata import MetadataService
@@ -19,6 +20,7 @@ __all__ = [
     'BillingService',
     'DashboardService',
     'DatasetService',
+    'EventsService',
     'ExecutionService',
     'ComputeEnvironmentService',
     'FileService',
