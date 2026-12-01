@@ -21,9 +21,12 @@ class PageArgs:
 
 T = TypeVar('T', bound=PageResp)
 
+# Larger pages can exceed the 6 MB Lambda response limit and return a 502 (CI-2080)
+RECORDS_PER_PAGE = 1000
+
 
 def get_all_records(records_getter: Callable[[PageArgs], Optional[PageResp[D]]],
-                    batch_size=5000, max_items=None) -> List[D]:
+                    batch_size=RECORDS_PER_PAGE, max_items=None) -> List[D]:
     next_token = None
     items = []
 
