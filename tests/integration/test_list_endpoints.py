@@ -21,12 +21,17 @@ pytestmark = pytest.mark.integration
 DETAIL_SAMPLE_SIZE = 20
 
 
+class DetailMismatch(Exception):
+    """The detail of an item is missing, or does not have the same ID as the listed item."""
+
+
 def _call(method: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Calls a service method, skipping the test if the credentials are not permitted to use it."""
     try:
         result = method(*args, **kwargs)
-    except ForbiddenException as e:
-        pytest.skip(f"Credentials are not permitted to call this method: {e}")
+    except ForbiddenException:
+        # The message of the exception comes from the API, keep it out of the (public) logs
+        pytest.skip("Credentials are not permitted to call this method")
     assert result is not None
     return result
 
@@ -39,18 +44,22 @@ def _check_details(items: List[Any], get_detail: Callable[[Any], Any]):
     if not items:
         pytest.skip("Nothing to load the details of")
 
-    failures = {}
+    failures = []
     for item in items[:DETAIL_SAMPLE_SIZE]:
         try:
             detail = get_detail(item)
-            assert detail is not None
-            assert detail.id == item.id
         except ForbiddenException:
             continue
         except Exception as e:
-            failures[item.id] = repr(e)
+            failures.append(e)
+            continue
 
-    assert not failures, f"Failed to load {len(failures)} items: {failures}"
+        if detail is None or detail.id != item.id:
+            failures.append(DetailMismatch())
+
+    # Raised as a group so that the report can describe each failure without printing item IDs or messages
+    if failures:
+        raise ExceptionGroup(f"Failed to load {len(failures)} items", failures)
 
 
 # Methods that are not scoped to a project

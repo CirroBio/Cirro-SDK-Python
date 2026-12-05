@@ -56,5 +56,7 @@ jobs:
           poetry install --all-extras
 
       - name: Run integration tests (pytest)
+        # The logs of this repository are public. tests/integration/conftest.py redacts the failure reports,
+        # do not add flags that print more (-s, -l, --log-cli-level, CIRRO_INTEGRATION_VERBOSE) here.
         run: |
-          poetry run pytest -m integration -rs
+          poetry run pytest tests/integration -m integration -rs --disable-warnings -p no:logging
