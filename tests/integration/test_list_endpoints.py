@@ -59,29 +59,19 @@ GLOBAL_METHODS = {
     "processes.list": lambda cirro: cirro.processes.list(),
     "processes.list[include_archived]": lambda cirro: cirro.processes.list(include_archived=True),
     "references.get_types": lambda cirro: cirro.references.get_types(),
-    "billing.list": lambda cirro: cirro.billing.list(),
     "workspaces.list_environments": lambda cirro: cirro.workspaces.list_environments(),
-    "dashboards.list_templates": lambda cirro: cirro.dashboards.list_templates(),
-    "metrics.get_all_metrics": lambda cirro: cirro.metrics.get_all_metrics(),
-    "users.list": lambda cirro: cirro.users.list(),
 }
 
 # Methods that are scoped to a project
 PROJECT_METHODS = {
     "projects.get": lambda cirro, project_id: cirro.projects.get(project_id),
-    "projects.get_users": lambda cirro, project_id: cirro.projects.get_users(project_id),
     "datasets.list": lambda cirro, project_id: cirro.datasets.list(project_id),
-    "metadata.get_project_samples": lambda cirro, project_id: cirro.metadata.get_project_samples(project_id),
-    "metadata.get_project_schema": lambda cirro, project_id: cirro.metadata.get_project_schema(project_id),
-    "compute_environments.list_environments_for_project":
-        lambda cirro, project_id: cirro.compute_environments.list_environments_for_project(project_id),
     "dashboards.list": lambda cirro, project_id: cirro.dashboards.list(project_id),
     "shares.list": lambda cirro, project_id: cirro.shares.list(project_id),
     "workspaces.list": lambda cirro, project_id: cirro.workspaces.list(project_id),
     "sheets.list": lambda cirro, project_id: cirro.sheets.list(project_id),
     "references.get_for_project": lambda cirro, project_id: cirro.references.get_for_project(project_id),
     "metrics.get_for_project": lambda cirro, project_id: cirro.metrics.get_for_project(project_id),
-    "execution.get_project_summary": lambda cirro, project_id: cirro.execution.get_project_summary(project_id),
 }
 
 
