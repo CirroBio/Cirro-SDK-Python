@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - integration-test
   schedule:
     # Daily, to catch API changes that the pinned API client cannot parse
     - cron: "0 14 * * *"
