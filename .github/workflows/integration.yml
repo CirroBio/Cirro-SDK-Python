@@ -1,0 +1,61 @@
+name: Integration tests
+
+# Read-only tests against a live Cirro instance.
+on:
+  push:
+    branches:
+      - main
+  schedule:
+    # Daily, to catch API changes that the pinned API client cannot parse
+    - cron: "0 14 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: integration-tests
+  cancel-in-progress: false
+
+jobs:
+  integration-test:
+    # Never run on forks
+    if: github.repository == 'CirroBio/Cirro-SDK-Python'
+    runs-on: ubuntu-latest
+    environment: integration
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CIRRO_BASE_URL: ${{ vars.CIRRO_BASE_URL }}
+      CIRRO_PROJECT_ID: ${{ secrets.CIRRO_PROJECT_ID }}
+      CIRRO_CLIENT_ID: ${{ secrets.CIRRO_CLIENT_ID }}
+      CIRRO_CLIENT_SECRET: ${{ secrets.CIRRO_CLIENT_SECRET }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check credentials are configured
+        run: |
+          for name in CIRRO_BASE_URL CIRRO_CLIENT_ID CIRRO_CLIENT_SECRET; do
+            if [ -z "${!name}" ]; then
+              echo "::error::$name is not set in the integration environment"
+              exit 1
+            fi
+          done
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip setuptools
+          pip install poetry
+          poetry install --all-extras
+
+      - name: Run integration tests (pytest)
+        # The logs of this repository are public. tests/integration/conftest.py redacts the failure reports,
+        # do not add flags that print more (-s, -l, --log-cli-level, CIRRO_INTEGRATION_VERBOSE) here.
+        run: |
+          poetry run pytest tests/integration -m integration -rs --disable-warnings -p no:logging

@@ -35,6 +35,11 @@ pytest-cov = "*"
 flake8 = "*"
 pdoc = "15.0.0"
 
+[tool.pytest.ini_options]
+markers = [
+    "integration: read-only tests against a live Cirro instance (needs CIRRO_BASE_URL, CIRRO_CLIENT_ID, CIRRO_CLIENT_SECRET)",
+]
+
 [tool.poetry.extras]
 pyodide = ["requests-aws4auth"]
 wdl = ["miniwdl"]
