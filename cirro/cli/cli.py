@@ -6,6 +6,7 @@ from cirro_api_client.v1.errors import CirroException
 
 from cirro.cli import run_create_pipeline_config, run_validate_folder
 from cirro.cli import run_ingest, run_download, run_configure, run_list_datasets
+from cirro.cli.backup import backup
 from cirro.config import Constants
 from cirro.cli.controller import handle_error, run_upload_reference, run_list_projects, run_list_files, \
     run_resume_upload
@@ -221,6 +222,9 @@ def configure():
 def create_pipeline_config(**kwargs):
     check_required_args(kwargs)
     run_create_pipeline_config(kwargs, interactive=kwargs.get('interactive'))
+
+
+run.add_command(backup)
 
 
 def _check_version():

@@ -1,0 +1,101 @@
+"""
+What the backup engine asks of Cirro, over the SDK.
+
+Tests swap in a fake with the same methods, so every method here needs one there too.
+"""
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from botocore.exceptions import ClientError
+from cirro_api_client.v1.api.processes import validate_file_requirements
+from cirro_api_client.v1.errors import NotFoundException
+from cirro_api_client.v1.models import Executor, Process, UploadDatasetRequest, ValidateFileRequirementsRequest
+
+from cirro.backup.note import BackupError
+from cirro.cirro_client import CirroApi
+from cirro.config import Constants
+from cirro.models.file import File, FileAccessContext
+
+# Cirro's data type for files of any kind
+GENERIC_DATA_TYPE = 'custom_dataset'
+
+
+class CirroRemote:
+    def __init__(self, cirro: CirroApi, threads: int = Constants.default_transfer_threads):
+        self._cirro = cirro
+        self._threads = threads
+        self._dataset_paths: Dict[str, str] = {}
+
+    def find_project(self, name_or_id: str) -> Tuple[str, str]:
+        """(id, name) of the project with that name or ID"""
+        for project in self._cirro.projects.list():
+            if name_or_id in (project.id, project.name):
+                return project.id, project.name
+        raise BackupError(f"No project named {name_or_id!r}")
+
+    def data_types(self) -> List[Process]:
+        return self._cirro.processes.list(process_type=Executor.INGEST)
+
+    def check_file_rules(self, process_id: str, files: List[str],
+                         sample_sheet: Optional[str]) -> Tuple[bool, Optional[str]]:
+        """
+        (whether the data type has file rules, why `files` don't meet them or None if they do).
+        Cirro checks these rules only here; it accepts any files on upload.
+        """
+        requirements = validate_file_requirements.sync(
+            process_id=process_id,
+            body=ValidateFileRequirementsRequest(file_names=files, sample_sheet=sample_sheet),
+            client=self._cirro.api_client
+        )
+        errors = [requirements.error_msg] if requirements.error_msg else []
+        errors += [f"{rule.description}: {rule.error_msg}"
+                   for rule in requirements.allowed_data_types if rule.error_msg]
+        return bool(requirements.allowed_data_types), '; '.join(errors) or None
+
+    def create_dataset(self, project_id: str, process_id: str, name: str, description: str,
+                       files: List[str]) -> str:
+        response = self._cirro.datasets.create(project_id, UploadDatasetRequest(
+            name=name,
+            process_id=process_id,
+            description=description,
+            expected_files=files
+        ))
+        return response.id
+
+    def upload(self, project_id: str, dataset_id: str, folder: Path, files: List[str]):
+        self._cirro.datasets.upload_files(project_id=project_id, dataset_id=dataset_id,
+                                          directory=folder, files=files, threads=self._threads)
+
+    def dataset_exists(self, project_id: str, dataset_id: str) -> bool:
+        try:
+            return self._cirro.datasets.get(project_id, dataset_id) is not None
+        except NotFoundException:
+            return False
+
+    def list_files(self, project_id: str, dataset_id: str) -> Dict[str, int]:
+        """Size of each file in the dataset, by path within the backed-up folder"""
+        listing = self._cirro.datasets.get_assets_listing(project_id, dataset_id)
+        return {f.normalized_path: f.size for f in listing.files}
+
+    def checksum(self, project_id: str, dataset_id: str, path: str) -> Optional[Tuple[str, str]]:
+        """
+        (algorithm, base64 value) of the file's copy in Cirro, or None if Cirro has no
+        whole-file checksum for it, or no such file.
+
+        Reads the object directly rather than the dataset's file listing, which Cirro only
+        builds once a dataset is ingested.
+        """
+        if dataset_id not in self._dataset_paths:
+            self._dataset_paths[dataset_id] = self._cirro.datasets.get(project_id, dataset_id).s3
+        file = File(relative_path=f'data/{path}', size=0,
+                    access_context=FileAccessContext.download(project_id, self._dataset_paths[dataset_id]))
+        try:
+            stats = self._cirro.file.get_file_stats(file)
+        except ClientError as err:
+            if err.response.get('Error', {}).get('Code') in ('404', 'NoSuchKey'):
+                return None
+            raise
+        if stats.get('ChecksumType', 'FULL_OBJECT') != 'FULL_OBJECT':
+            return None
+        key = next((k for k in stats if k.startswith('Checksum') and k != 'ChecksumType'), None)
+        return (key[len('Checksum'):], stats[key]) if key else None
