@@ -36,7 +36,7 @@ There are three ways to authenticate:
    portal = DataPortal(client=CirroApi(auth_info=auth))
    ```
 
-   See [OAuth Apps](https://docs.cirro.bio/cli-sdk/oauth-apps/) for how to
+   See [OAuth Apps](https://cirro.bio/docs/build/apps/oauth-registration/) for how to
    create the client ID and secret.
 
 3. **Non-blocking browser login.** `cirro.sdk.login.DataPortalLogin` returns
