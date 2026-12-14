@@ -101,7 +101,7 @@ class DeveloperHelper:
         Tests the file name validation for a given dataset against specified regex patterns.
 
         Used when configuring Cirro's sample autopopulation feature.
-        More info: https://docs.cirro.bio/features/samples/#using-auto-population
+        More info: https://cirro.bio/docs/manage/samples/#using-auto-population
 
         Args:
             project_id (str): ID of the project holding the dataset.

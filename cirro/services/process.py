@@ -129,7 +129,7 @@ class ProcessService(BaseService):
 
         If the repository is private, you must complete the authorization flow on the UI.
 
-        See https://docs.cirro.bio/pipelines/importing-custom-pipelines/ for more info.
+        See https://cirro.bio/docs/build/pipelines/import/ for more info.
 
         Args:
             process (Process): Process to create
@@ -233,7 +233,7 @@ class ProcessService(BaseService):
 
         This updates the pipeline configurations in Cirro (form configuration,
          input mapping, preprocess etc.) to match what is in the configured repository.
-        See https://docs.cirro.bio/pipelines/configuring-pipeline/ for more details.
+        See https://cirro.bio/docs/build/pipelines/configuration/ for more details.
 
         Args:
             process_id (str): ID of the process to sync

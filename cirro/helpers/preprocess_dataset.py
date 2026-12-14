@@ -86,7 +86,7 @@ class PreprocessDataset:
     the analysis workflow for a dataset.
 
     For use in the `preprocess.py` script.
-    More info: https://docs.cirro.bio/pipelines/preprocess-script/
+    More info: https://cirro.bio/docs/build/pipelines/preprocess-scripts/
     """
     samplesheet: 'DataFrame'
     """
@@ -95,7 +95,7 @@ class PreprocessDataset:
 
     Deprecated: this will be removed in a future release.
 
-    More info: https://docs.cirro.bio/pipelines/preprocess-script/#dssamplesheet
+    More info: https://cirro.bio/docs/build/pipelines/preprocess-scripts/#dssamplesheet
     """
     files: 'DataFrame'
     """
@@ -104,7 +104,7 @@ class PreprocessDataset:
 
     Deprecated: this will be removed in a future release.
 
-    More info: https://docs.cirro.bio/pipelines/preprocess-script/#dsfiles
+    More info: https://cirro.bio/docs/build/pipelines/preprocess-scripts/#dsfiles
     """
     params: dict
     """
@@ -113,14 +113,14 @@ class PreprocessDataset:
 
     This is read-only, use `add_param` to add new parameters or `remove_param` to remove them.
 
-    More info: https://docs.cirro.bio/pipelines/preprocess-script/#dsparams
+    More info: https://cirro.bio/docs/build/pipelines/preprocess-scripts/#dsparams
     """
     metadata: dict
     """
     Detailed information about the dataset at the time of analysis,
     including the project, process, and input datasets.
 
-    More info: https://docs.cirro.bio/pipelines/preprocess-script/#dsmetadata
+    More info: https://cirro.bio/docs/build/pipelines/preprocess-scripts/#dsmetadata
     """
     dataset_root: str
     """
