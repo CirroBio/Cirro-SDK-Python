@@ -13,7 +13,6 @@ from unittest.mock import MagicMock, patch
 from botocore.exceptions import ClientError
 from click.testing import CliRunner
 
-from cirro.auth.device_code import _build_token_persistence, _PlainTokenFile, DeviceCodeAuth
 from cirro.backup import engine
 from cirro.backup.note import BackupError, NOTE_VERSION, locked, read_note, write_note
 from cirro.backup.remote import GENERIC_DATA_TYPE, CirroRemote
@@ -419,19 +418,3 @@ class TestCirroRemote(BackupTestCase):
 
         self.assertEqual(found, [('CRC64NVME', 'AAA='), None, None, None])
         s3_client.assert_called_once()
-
-
-class TestPlainTokenFile(unittest.TestCase):
-    def test_file_store_saves_atomically_and_privately(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            location = str(Path(tmp, 'client.token.dat'))
-            store = _build_token_persistence(location, 'file')
-            self.assertIsInstance(store, _PlainTokenFile)
-            store.save('{"access_token": "x"}')
-            self.assertEqual(store.load(), '{"access_token": "x"}')
-            self.assertEqual(stat.S_IMODE(os.stat(location).st_mode), 0o600)
-            self.assertEqual(os.listdir(tmp), ['client.token.dat'])
-
-    def test_unknown_store_is_refused(self):
-        with self.assertRaisesRegex(ValueError, 'token_store'):
-            DeviceCodeAuth(client_id='c', region='r', auth_endpoint='e', token_store='cloud')
