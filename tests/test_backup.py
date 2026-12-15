@@ -8,17 +8,19 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from click.testing import CliRunner
 
 from cirro.auth.device_code import _build_token_persistence, _PlainTokenFile, DeviceCodeAuth
 from cirro.backup import engine
 from cirro.backup.note import BackupError, NOTE_VERSION, locked, read_note, write_note
-from cirro.backup.remote import GENERIC_DATA_TYPE
+from cirro.backup.remote import GENERIC_DATA_TYPE, CirroRemote
 from cirro.backup.scan import LOCK_NAME, NOTE_NAME, scan_folder
 from cirro.cli.cli import run
 from cirro.file_utils import get_checksum
+from cirro.services.dataset import DatasetService
+from cirro.services.file import FileService
 
 PROJECT = ('proj-1', 'Genomics')
 FASTQ_TYPE = 'paired_dnaseq'
@@ -45,7 +47,8 @@ class FakeRemote:
         self.datasets = {}
         self.uploads = []
         self.fail_upload_after = None
-        self.rules = {FASTQ_TYPE: _fastq_rule, TEXT_TYPE: _text_rule, 'no_rules': lambda files: (False, None)}
+        self.rules = {FASTQ_TYPE: _fastq_rule, TEXT_TYPE: _text_rule, 'images': lambda files: (True, None),
+                      'no_rules': lambda files: (False, None)}
 
     def find_project(self, name_or_id):
         if name_or_id in PROJECT:
@@ -56,9 +59,12 @@ class FakeRemote:
         return [SimpleNamespace(id=GENERIC_DATA_TYPE, name='Files'),
                 SimpleNamespace(id=FASTQ_TYPE, name='Paired DNAseq'),
                 SimpleNamespace(id=TEXT_TYPE, name='Text files'),
+                SimpleNamespace(id='images', name='Images'),  # its rules accept any file, as in Cirro
                 SimpleNamespace(id='no_rules', name='Anything')]
 
     def check_file_rules(self, process_id, files, sample_sheet):
+        if sample_sheet:  # as Cirro does, check the sheet in place of the file rules
+            return True, None
         return self.rules.get(process_id, lambda f: (False, None))(files)
 
     def create_dataset(self, project_id, process_id, name, description, files):
@@ -172,6 +178,12 @@ class TestCreate(BackupTestCase):
         self.write('image.tif', 'pixels')
         self.create()
         self.assertEqual(self.remote.datasets['ds-0']['process'], GENERIC_DATA_TYPE)
+
+    def test_a_sample_sheet_does_not_make_every_type_match(self):
+        self.write('reads_R1.fastq.gz', 'reads')
+        self.write('samplesheet.csv', 'sample,fastq_1\ns1,reads_R1.fastq.gz\n')
+        self.create()
+        self.assertEqual(self.remote.datasets['ds-0']['process'], FASTQ_TYPE)
 
     def test_several_matching_types_must_be_chosen(self):
         self.write('notes.txt', 'text')
@@ -359,6 +371,23 @@ class TestCli(BackupTestCase):
         result = self.invoke('status', str(self.folder))
         self.assertEqual(result.exit_code, 1)
         self.assertIn("isn't inside a backed-up folder", result.output)
+
+
+class TestCirroRemote(BackupTestCase):
+    def test_upload_goes_through_the_sdk(self):
+        self.write('a.txt', 'alpha')
+        self.write('sub dir/b.txt', 'beta')
+        s3_client = MagicMock()
+        files = FileService(api_client=None, checksum_method=None, transfer_retries=1)
+        datasets = DatasetService(api_client=None, file_service=files)
+        with patch.object(files, '_generate_s3_client', return_value=s3_client), \
+                patch.object(datasets, 'get', return_value=SimpleNamespace(s3='s3://bucket/datasets/ds-0')):
+            remote = CirroRemote(SimpleNamespace(datasets=datasets), threads=1)
+            remote.upload(PROJECT[0], 'ds-0', self.folder, ['a.txt', 'sub dir/b.txt'])
+
+        sent = {call.kwargs['key']: call.kwargs['file_path'] for call in s3_client.upload_file.call_args_list}
+        self.assertEqual(sent, {'datasets/ds-0/data/a.txt': self.folder / 'a.txt',
+                                'datasets/ds-0/data/sub dir/b.txt': self.folder / 'sub dir/b.txt'})
 
 
 class TestPlainTokenFile(unittest.TestCase):

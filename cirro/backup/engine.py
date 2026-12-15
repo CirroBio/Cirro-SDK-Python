@@ -19,6 +19,8 @@ UPLOAD_BATCH_FILES = 100
 # Files checked between saves of the note during verify
 VERIFY_SAVE_EVERY = 100
 SAMPLE_SHEET_NAME = 'samplesheet.csv'
+# A name no data type is meant for: a type that accepts it accepts any file
+MADE_UP_FILE_NAME = 'cirro-backup.no-such-type'
 
 Say = Callable[[str], None]
 
@@ -110,16 +112,15 @@ def _read_sample_sheet(folder: Path) -> Optional[str]:
 def choose_data_type(remote: CirroRemote, folder: Path, files: List[str], data_type: Optional[str], say: Say) -> str:
     """
     The data type for a new backup: the one named, checked against its file rules, or the one
-    whose file rules these files meet. Several matches need the user to choose; none means the
-    generic type.
+    whose file rules these files meet, ignoring types that accept any file. Several matches need
+    the user to choose; none means the generic type.
     """
     types = remote.data_types()
-    sample_sheet = _read_sample_sheet(folder)
     if data_type:
         chosen = next((t for t in types if data_type in (t.id, t.name)), None)
         if chosen is None:
             raise BackupError(f"No data type named {data_type!r}")
-        _, error = remote.check_file_rules(chosen.id, files, sample_sheet)
+        _, error = remote.check_file_rules(chosen.id, files, _read_sample_sheet(folder))
         if error:
             raise BackupError(f"These files don't fit {chosen.name}: {error}")
         return chosen.id
@@ -129,8 +130,9 @@ def choose_data_type(remote: CirroRemote, folder: Path, files: List[str], data_t
     for t in types:
         if t.id == GENERIC_DATA_TYPE:
             continue
-        has_rules, error = remote.check_file_rules(t.id, files, sample_sheet)
-        if has_rules and not error:
+        # Without the sample sheet: given one, Cirro checks the sheet instead of the file rules
+        has_rules, error = remote.check_file_rules(t.id, files, None)
+        if has_rules and not error and remote.check_file_rules(t.id, [MADE_UP_FILE_NAME], None)[1]:
             matches.append(t)
     if len(matches) > 1:
         names = ', '.join(f"{t.name} ({t.id})" for t in matches)

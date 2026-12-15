@@ -64,7 +64,7 @@ class CirroRemote:
 
     def upload(self, project_id: str, dataset_id: str, folder: Path, files: List[str]):
         self._cirro.datasets.upload_files(project_id=project_id, dataset_id=dataset_id,
-                                          directory=folder, files=files, threads=self._threads)
+                                          directory=str(folder), files=files, threads=self._threads)
 
     def dataset_exists(self, project_id: str, dataset_id: str) -> bool:
         try:
