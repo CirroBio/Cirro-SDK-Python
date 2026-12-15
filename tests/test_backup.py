@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from botocore.exceptions import ClientError
 from click.testing import CliRunner
 
 from cirro.auth.device_code import _build_token_persistence, _PlainTokenFile, DeviceCodeAuth
@@ -44,6 +45,7 @@ class FakeRemote:
     """
     def __init__(self, store: Path):
         self.store = store
+        self.threads = 4
         self.datasets = {}
         self.uploads = []
         self.fail_upload_after = None
@@ -267,6 +269,13 @@ class TestVerify(BackupTestCase):
         self.assertEqual(result.missing, ['b.txt'])
         self.assertEqual(self.states()['a.txt'], 'changed')
 
+    def test_every_file_is_checked_across_batches(self):
+        self.remote.datasets[self.first]['checksums']['b.txt'] = 'AAAAAAAAAAA='
+        with patch.object(engine, 'CHECK_BATCH_FILES', 1):
+            result = engine.verify(self.remote, self.folder, say=self.say)
+        self.assertEqual(result.outcomes, {'match': 1, 'differs': 1})
+        self.assertEqual(self.states(), {'a.txt': 'synced', 'b.txt': 'changed'})
+
     def test_stops_when_a_dataset_was_deleted_in_cirro(self):
         del self.remote.datasets[self.first]
         with self.assertRaisesRegex(BackupError, 'no longer exists in Cirro'):
@@ -388,6 +397,28 @@ class TestCirroRemote(BackupTestCase):
         sent = {call.kwargs['key']: call.kwargs['file_path'] for call in s3_client.upload_file.call_args_list}
         self.assertEqual(sent, {'datasets/ds-0/data/a.txt': self.folder / 'a.txt',
                                 'datasets/ds-0/data/sub dir/b.txt': self.folder / 'sub dir/b.txt'})
+
+    def test_checksums_share_one_client(self):
+        stats = {'data/whole.txt': {'ChecksumCRC64NVME': 'AAA=', 'ChecksumType': 'FULL_OBJECT'},
+                 'data/parts.txt': {'ChecksumSHA256': 'BBB=-2', 'ChecksumType': 'COMPOSITE'},
+                 'data/old.txt': {'ETag': 'x'}}
+
+        def get_file_stats(bucket, key):
+            rel = key.removeprefix('datasets/ds-0/')
+            if bucket != 'bucket' or rel not in stats:
+                raise ClientError({'Error': {'Code': '404'}}, 'HeadObject')
+            return stats[rel]
+
+        cirro = MagicMock()
+        cirro.datasets.get.return_value = SimpleNamespace(s3='s3://bucket/datasets/ds-0')
+        with patch('cirro.backup.remote.S3Client') as s3_client:
+            s3_client.return_value.get_file_stats.side_effect = get_file_stats
+            remote = CirroRemote(cirro)
+            found = [remote.checksum(PROJECT[0], 'ds-0', path)
+                     for path in ('whole.txt', 'parts.txt', 'old.txt', 'absent.txt')]
+
+        self.assertEqual(found, [('CRC64NVME', 'AAA='), None, None, None])
+        s3_client.assert_called_once()
 
 
 class TestPlainTokenFile(unittest.TestCase):

@@ -3,6 +3,8 @@ What the backup engine asks of Cirro, over the SDK.
 
 Tests swap in a fake with the same methods, so every method here needs one there too.
 """
+import threading
+from functools import partial
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -13,8 +15,9 @@ from cirro_api_client.v1.models import Executor, Process, UploadDatasetRequest, 
 
 from cirro.backup.note import BackupError
 from cirro.cirro_client import CirroApi
+from cirro.clients.s3 import S3Client
 from cirro.config import Constants
-from cirro.models.file import File, FileAccessContext
+from cirro.models.file import FileAccessContext
 
 # Cirro's data type for files of any kind
 GENERIC_DATA_TYPE = 'custom_dataset'
@@ -23,8 +26,9 @@ GENERIC_DATA_TYPE = 'custom_dataset'
 class CirroRemote:
     def __init__(self, cirro: CirroApi, threads: int = Constants.default_transfer_threads):
         self._cirro = cirro
-        self._threads = threads
-        self._dataset_paths: Dict[str, str] = {}
+        self.threads = threads
+        self._dataset_files_cache: Dict[str, Tuple[FileAccessContext, S3Client]] = {}
+        self._dataset_files_lock = threading.Lock()
 
     def find_project(self, name_or_id: str) -> Tuple[str, str]:
         """(id, name) of the project with that name or ID"""
@@ -64,7 +68,7 @@ class CirroRemote:
 
     def upload(self, project_id: str, dataset_id: str, folder: Path, files: List[str]):
         self._cirro.datasets.upload_files(project_id=project_id, dataset_id=dataset_id,
-                                          directory=str(folder), files=files, threads=self._threads)
+                                          directory=str(folder), files=files, threads=self.threads)
 
     def dataset_exists(self, project_id: str, dataset_id: str) -> bool:
         try:
@@ -85,12 +89,9 @@ class CirroRemote:
         Reads the object directly rather than the dataset's file listing, which Cirro only
         builds once a dataset is ingested.
         """
-        if dataset_id not in self._dataset_paths:
-            self._dataset_paths[dataset_id] = self._cirro.datasets.get(project_id, dataset_id).s3
-        file = File(relative_path=f'data/{path}', size=0,
-                    access_context=FileAccessContext.download(project_id, self._dataset_paths[dataset_id]))
+        location, s3_client = self._dataset_files(project_id, dataset_id)
         try:
-            stats = self._cirro.file.get_file_stats(file)
+            stats = s3_client.get_file_stats(bucket=location.bucket, key=f'{location.prefix}/data/{path}')
         except ClientError as err:
             if err.response.get('Error', {}).get('Code') in ('404', 'NoSuchKey'):
                 return None
@@ -99,3 +100,15 @@ class CirroRemote:
             return None
         key = next((k for k in stats if k.startswith('Checksum') and k != 'ChecksumType'), None)
         return (key[len('Checksum'):], stats[key]) if key else None
+
+    def _dataset_files(self, project_id: str, dataset_id: str) -> Tuple[FileAccessContext, S3Client]:
+        """
+        Where the dataset's files are, and one S3 client to read them with. Building a client
+        and its connection takes far longer than a lookup, so every lookup shares it.
+        """
+        with self._dataset_files_lock:
+            if dataset_id not in self._dataset_files_cache:
+                location = FileAccessContext.download(project_id, self._cirro.datasets.get(project_id, dataset_id).s3)
+                s3_client = S3Client(partial(self._cirro.file.get_access_credentials, location), threads=self.threads)
+                self._dataset_files_cache[dataset_id] = location, s3_client
+            return self._dataset_files_cache[dataset_id]

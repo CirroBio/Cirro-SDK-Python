@@ -3,10 +3,11 @@ Back up a folder to Cirro as one dataset and keep track of it: create, verify an
 """
 import getpass
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 from cirro.backup.note import (APP_NOTE_VERSION, BackupError, Note, find_root, from_app_note, locked, note_path,
                                read_note, read_raw, write_note)
@@ -17,7 +18,7 @@ from cirro.file_utils import get_checksum
 # Files sent per upload call; the note records progress after each batch so a rerun resumes
 UPLOAD_BATCH_FILES = 100
 # Files checked between saves of the note during verify
-VERIFY_SAVE_EVERY = 100
+CHECK_BATCH_FILES = 100
 SAMPLE_SHEET_NAME = 'samplesheet.csv'
 # A name no data type is meant for: a type that accepts it accepts any file
 MADE_UP_FILE_NAME = 'cirro-backup.no-such-type'
@@ -62,6 +63,21 @@ def compare(path: Path, fp: List[int], remote: Optional[Tuple[str, str]]) -> str
     except RuntimeWarning:  # an algorithm the SDK can't compute
         return 'unavailable'
     return 'match' if local == value else 'differs'
+
+
+def _compare_batches(remote: CirroRemote, root: Path, note: Note,
+                     fps: Dict[str, List[int]]) -> Iterator[List[Tuple[str, str]]]:
+    """
+    Compare each of these files with its copy in Cirro, `remote.threads` at a time. Yields
+    (path, outcome) pairs a batch at a time, so stopping early only waits for one batch.
+    """
+    def check(rel: str) -> Tuple[str, str]:
+        return rel, compare(root / rel, fps[rel], remote.checksum(note.project_id, note.dataset['id'], rel))
+
+    paths = sorted(fps)
+    with ThreadPoolExecutor(max_workers=remote.threads) as executor:
+        for start in range(0, len(paths), CHECK_BATCH_FILES):
+            yield list(executor.map(check, paths[start:start + CHECK_BATCH_FILES]))
 
 
 def file_states(scan: Scan, note: Note) -> Dict[str, str]:
@@ -215,11 +231,11 @@ def _finish_upload(remote: CirroRemote, root: Path, note: Note, say: Say):
         say(f"Uploaded {total - len(todo) + start + len(batch):,} of {total:,} files")
 
     outcomes = Counter()
-    for rel in pending['files']:
-        fp = pending['uploaded'][rel]
-        outcome = compare(root / rel, fp, remote.checksum(note.project_id, dataset_id, rel))
-        outcomes[outcome] += 1
-        note.files[rel] = {'size': fp[0], 'fp': fp if outcome == 'match' else None}
+    for batch in _compare_batches(remote, root, note, pending['uploaded']):
+        for rel, outcome in batch:
+            fp = pending['uploaded'][rel]
+            outcomes[outcome] += 1
+            note.files[rel] = {'size': fp[0], 'fp': fp if outcome == 'match' else None}
     note.dataset.update(uploaded_at=datetime.now(timezone.utc).isoformat(timespec='seconds'),
                         uploaded_by=getpass.getuser())
     note.pending = None
@@ -260,21 +276,17 @@ def verify(remote: CirroRemote, path: Path, say: Say = print) -> VerifyResult:
         scan = scan_folder(root, note.include_hidden)
         sub = _subpath(root, path)
         result = VerifyResult(root=root)
-        todo = sorted(p for p in note.files if _under(p, sub))
-        say(f"Checking {len(todo):,} files against Cirro")
-        for i, rel in enumerate(todo, start=1):
-            if rel not in scan.files:
-                if rel not in note.freed:
-                    result.missing.append(rel)
-                continue
-            outcome = compare(root / rel, scan.files[rel], remote.checksum(note.project_id, dataset_id, rel))
-            result.outcomes[outcome] += 1
-            if outcome == 'differs':
-                result.differs.append(rel)
-            if outcome != 'changed':  # changed while being read: leave it for the next check
-                note.files[rel]['fp'] = scan.files[rel] if outcome == 'match' else None
-            if i % VERIFY_SAVE_EVERY == 0:
-                write_note(root, note)
-        write_note(root, note)
+        backed_up = [p for p in note.files if _under(p, sub)]
+        result.missing = sorted(p for p in backed_up if p not in scan.files and p not in note.freed)
+        here = {p: scan.files[p] for p in backed_up if p in scan.files}
+        say(f"Checking {len(here):,} files against Cirro")
+        for batch in _compare_batches(remote, root, note, here):
+            for rel, outcome in batch:
+                result.outcomes[outcome] += 1
+                if outcome == 'differs':
+                    result.differs.append(rel)
+                if outcome != 'changed':  # changed while being read: leave it for the next check
+                    note.files[rel]['fp'] = here[rel] if outcome == 'match' else None
+            write_note(root, note)
         result.new = sum(1 for p in scan.files if p not in note.files and _under(p, sub))
         return result
