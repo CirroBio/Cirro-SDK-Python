@@ -1,13 +1,12 @@
 import json
 import logging
-import os
 import sys
 import threading
 import time
 from datetime import datetime, timedelta
 from io import StringIO
 from pathlib import Path
-from typing import Optional, Union
+from typing import Optional
 from typing import TYPE_CHECKING
 
 import boto3
@@ -26,37 +25,7 @@ from cirro.config import Constants
 logger = logging.getLogger()
 
 
-TOKEN_STORES = ('keyring', 'file')
-
-
-class _PlainTokenFile:
-    """
-    The saved login as a plain file, readable only by its owner.
-
-    Saves go through a temporary file and a rename, so another process reading at the
-    same moment never sees a half-written file (which it would treat as invalid and delete).
-    """
-    def __init__(self, location: str):
-        self._location = Path(location)
-        self._location.parent.mkdir(parents=True, exist_ok=True)
-
-    def load(self) -> str:
-        return self._location.read_text()
-
-    def save(self, content: str):
-        tmp = self._location.with_name(f'.{self._location.name}.{os.getpid()}.tmp')
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, 'w') as handle:
-            handle.write(content)
-        os.replace(tmp, self._location)
-
-    def get_location(self) -> str:
-        return str(self._location)
-
-
-def _build_token_persistence(location: str, token_store: str):
-    if token_store == 'file':
-        return _PlainTokenFile(location)
+def _build_token_persistence(location: str, fallback_to_plaintext=False):
     try:
         if sys.platform.startswith('win'):
             from msal_extensions import FilePersistenceWithDataProtection
@@ -69,8 +38,11 @@ def _build_token_persistence(location: str, token_store: str):
             return LibsecretPersistence(location)
         raise RuntimeError(f"Unsupported platform: {sys.platform}")
     except Exception:
+        if not fallback_to_plaintext:
+            raise
+        from cirro.auth.atomic_persistence import AtomicFilePersistence
         logger.debug("Encryption unavailable. Opting in to plain text.")
-        return _PlainTokenFile(location)
+        return AtomicFilePersistence(location)
 
 
 def _initialize_auth_flow(client_id: str, auth_endpoint: str) -> DeviceTokenResponse:
@@ -125,9 +97,6 @@ class DeviceCodeAuth(AuthInfo):
     :param region: The AWS region where the Cognito user pool is located
     :param auth_endpoint: The endpoint for the OAuth authorization server
     :param enable_cache: Optionally enable cache to avoid re-authentication
-    :param token_store: Where a cached login is kept: 'keyring' (the operating system's
-        secure store, or a plain file where there is none) or 'file' (always the plain file
-        <client_id>.token.dat in the Cirro home folder, for tools that read it directly)
     :param auth_io: Optionally provide a StringIO object for the authentication link
     :param await_completion:
         If True, block until the user completes the authorization.
@@ -147,21 +116,18 @@ class DeviceCodeAuth(AuthInfo):
         auth_endpoint: str,
         enable_cache=False,
         auth_io: Optional[StringIO] = None,
-        await_completion=True,
-        token_store: str = 'keyring'
+        await_completion=True
     ):
-        if token_store not in TOKEN_STORES:
-            raise ValueError(f"token_store must be one of {', '.join(TOKEN_STORES)}, not {token_store!r}")
         self.client_id = client_id
         self.auth_endpoint = auth_endpoint
         self.region = region
         self._token_info: Optional[OAuthTokenResponse] = None
-        self._persistence: Optional[Union[BasePersistence, _PlainTokenFile]] = None
+        self._persistence: Optional[BasePersistence] = None
         self._flow: Optional[DeviceTokenResponse] = None
         self._token_path = Path(Constants.home, f'{client_id}.token.dat').expanduser()
 
         if enable_cache:
-            self._persistence = _build_token_persistence(str(self._token_path), token_store)
+            self._persistence = _build_token_persistence(str(self._token_path), fallback_to_plaintext=True)
             self._token_info = self._load_token_info()
 
         # Check saved token for change in endpoint

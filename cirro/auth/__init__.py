@@ -47,7 +47,6 @@ def get_auth_info_from_config(app_config: AppConfig, auth_io: Optional[StringIO]
                               client_id=app_config.client_id,
                               auth_endpoint=app_config.auth_endpoint,
                               enable_cache=auth_config.get('enable_cache') == 'True',
-                              token_store=auth_config.get('token_store', 'keyring'),
                               auth_io=auth_io)
 
     if matched_auth_method == ClientCredentialsAuth:

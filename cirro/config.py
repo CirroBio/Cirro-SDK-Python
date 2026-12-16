@@ -41,12 +41,10 @@ def save_user_config(user_config: UserConfig):
         'base_url': user_config.base_url,
         'transfer_max_retries': Constants.default_max_retries
     }
-    ini_config[user_config.auth_method] = user_config.auth_method_config
     if original_user_config:
         ini_config['General']['transfer_max_retries'] = str(original_user_config.transfer_max_retries)
-        if token_store := original_user_config.auth_method_config.get('token_store'):
-            ini_config[user_config.auth_method].setdefault('token_store', token_store)
 
+    ini_config[user_config.auth_method] = user_config.auth_method_config
     Constants.config_path.parent.mkdir(exist_ok=True)
     with Constants.config_path.open('w') as configfile:
         ini_config.write(configfile)
