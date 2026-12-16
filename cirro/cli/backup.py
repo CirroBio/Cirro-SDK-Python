@@ -8,6 +8,15 @@ from cirro.config import Constants
 from cirro.file_utils import bytes_to_human_readable
 
 STATES = ('synced', 'changed', 'new', 'freed', 'missing')
+# How a check of a file against Cirro is reported; see cirro.backup.engine.CheckResult
+OUTCOMES = {
+    'match': 'match Cirro by checksum',
+    'differs': 'differ from Cirro',
+    'absent': "can't be found in Cirro",
+    'unavailable': 'have no checksum in Cirro',
+    'changed': 'changed while being uploaded or checked'
+}
+LISTED_OUTCOMES = ('differs', 'absent', 'changed')
 
 path_argument = click.argument('path', default='.', type=click.Path(exists=True, file_okay=False, path_type=Path))
 threads_option = click.option('--threads', default=Constants.default_transfer_threads, show_default=True, type=int,
@@ -29,10 +38,25 @@ def _remote(threads: int = Constants.default_transfer_threads):
 
 def _run(command, *args, **kwargs):
     from cirro.backup.note import BackupError
+    from cirro.backup.remote import REMOTE_ERRORS
     try:
         return command(*args, **kwargs)
-    except BackupError as err:
+    except (BackupError, *REMOTE_ERRORS) as err:
         raise click.ClickException(str(err))
+
+
+def _report(result):
+    counts = Counter(result.outcomes.values())
+    summary = [f"{counts[outcome]:,} {label}" for outcome, label in OUTCOMES.items() if counts[outcome]]
+    click.echo(', '.join(summary) or 'No files to check')
+    lists = [(label, result.paths(outcome)) for outcome, label in OUTCOMES.items() if outcome in LISTED_OUTCOMES]
+    for label, paths in (*lists, ('are missing here', result.missing)):
+        if paths:
+            click.echo(f"{len(paths):,} files {label}:")
+            for file_path in paths:
+                click.echo(f"  {file_path}")
+    if result.new:
+        click.echo(f"{result.new:,} new files aren't in the backup")
 
 
 @click.group(help='Back up a folder to Cirro and check that it still matches')
@@ -76,9 +100,10 @@ def status(path, list_files, only_states):
                 click.echo(f"blocked\t{file_path}\t{why}")
 
 
-@backup.command(help='Upload a folder as a new dataset and write a note at its root saying where it went')
+@backup.command(help='Upload a folder as a new dataset and write a note at its root saying where it went. '
+                     'Run it again with just the folder to continue an upload that was interrupted.')
 @path_argument
-@click.option('--project', required=True, help='Name or ID of the project')
+@click.option('--project', help='Name or ID of the project (required for a new backup)')
 @click.option('--name', help='Name of the dataset (default: the folder name)')
 @click.option('--data-type', help='Name or ID of the data type (default: the one whose file rules '
                                   'these files meet, or the generic type)')
@@ -87,20 +112,14 @@ def status(path, list_files, only_states):
 @threads_option
 def create(path, project, name, data_type, description, include_hidden, threads):
     engine = _engine()
-    _run(engine.create, _remote(threads), path, project=project, name=name, data_type=data_type,
-         description=description, include_hidden=include_hidden, say=click.echo)
+    result = _run(engine.create, _run(_remote, threads), path, project=project, name=name, data_type=data_type,
+                  description=description, include_hidden=include_hidden, say=click.echo)
+    click.echo(f"Backed up to dataset {result.dataset_id}")
+    _report(result)
 
 
 @backup.command(help="Compare each file's checksum with its copy in Cirro")
 @path_argument
 def verify(path):
     engine = _engine()
-    result = _run(engine.verify, _remote(), path, say=click.echo)
-    click.echo(engine.describe(result.outcomes))
-    for label, paths in (('Differs from Cirro', result.differs), ('Missing here', result.missing)):
-        if paths:
-            click.echo(f"{label}: {len(paths):,} files")
-            for file_path in paths:
-                click.echo(f"  {file_path}")
-    if result.new:
-        click.echo(f"{result.new:,} new files aren't in the backup")
+    _report(_run(engine.verify, _run(_remote), path, say=click.echo))

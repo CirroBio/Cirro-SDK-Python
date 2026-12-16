@@ -8,10 +8,12 @@ from functools import partial
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from botocore.exceptions import ClientError
+import httpx
+from botocore.exceptions import BotoCoreError, ClientError
 from cirro_api_client.v1.api.processes import validate_file_requirements
-from cirro_api_client.v1.errors import NotFoundException
-from cirro_api_client.v1.models import Executor, Process, UploadDatasetRequest, ValidateFileRequirementsRequest
+from cirro_api_client.v1.errors import CirroException, NotFoundException, UnexpectedStatus
+from cirro_api_client.v1.models import (Executor, Process, Status, UploadDatasetRequest,
+                                        ValidateFileRequirementsRequest)
 
 from cirro.backup.note import BackupError
 from cirro.cirro_client import CirroApi
@@ -21,6 +23,15 @@ from cirro.models.file import FileAccessContext
 
 # Cirro's data type for files of any kind
 GENERIC_DATA_TYPE = 'custom_dataset'
+# Cirro keeps a deleted dataset's record, with one of these statuses
+DELETED_STATUSES = (Status.DELETE, Status.DELETING, Status.DELETED)
+# What a call to Cirro or S3 raises when the network, the sign-in or the service fails; the SDK
+# raises RuntimeError for failed uploads and expired sign-ins
+REMOTE_ERRORS = (CirroException, UnexpectedStatus, httpx.HTTPError, BotoCoreError, ClientError, OSError, RuntimeError)
+
+
+class NotInCirro(Exception):
+    """The file isn't in the dataset, or the user can't read it there."""
 
 
 class CirroRemote:
@@ -70,21 +81,18 @@ class CirroRemote:
         self._cirro.datasets.upload_files(project_id=project_id, dataset_id=dataset_id,
                                           directory=str(folder), files=files, threads=self.threads)
 
-    def dataset_exists(self, project_id: str, dataset_id: str) -> bool:
+    def dataset_status(self, project_id: str, dataset_id: str) -> Optional[Status]:
+        """The dataset's status, or None if it was deleted"""
         try:
-            return self._cirro.datasets.get(project_id, dataset_id) is not None
+            dataset = self._cirro.datasets.get(project_id, dataset_id)
         except NotFoundException:
-            return False
-
-    def list_files(self, project_id: str, dataset_id: str) -> Dict[str, int]:
-        """Size of each file in the dataset, by path within the backed-up folder"""
-        listing = self._cirro.datasets.get_assets_listing(project_id, dataset_id)
-        return {f.normalized_path: f.size for f in listing.files}
+            return None
+        return None if dataset is None or dataset.status in DELETED_STATUSES else dataset.status
 
     def checksum(self, project_id: str, dataset_id: str, path: str) -> Optional[Tuple[str, str]]:
         """
         (algorithm, base64 value) of the file's copy in Cirro, or None if Cirro has no
-        whole-file checksum for it, or no such file.
+        whole-file checksum for it. Raises NotInCirro if it can't be found.
 
         Reads the object directly rather than the dataset's file listing, which Cirro only
         builds once a dataset is ingested.
@@ -93,8 +101,9 @@ class CirroRemote:
         try:
             stats = s3_client.get_file_stats(bucket=location.bucket, key=f'{location.prefix}/data/{path}')
         except ClientError as err:
-            if err.response.get('Error', {}).get('Code') in ('404', 'NoSuchKey'):
-                return None
+            # Download credentials can't list the bucket, so S3 answers 403 for a missing object
+            if err.response.get('Error', {}).get('Code') in ('403', '404'):
+                raise NotInCirro(path) from err
             raise
         if stats.get('ChecksumType', 'FULL_OBJECT') != 'FULL_OBJECT':
             return None

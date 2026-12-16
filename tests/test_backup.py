@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import shutil
@@ -11,11 +12,12 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from botocore.exceptions import ClientError
+from cirro_api_client.v1.models import Status
 from click.testing import CliRunner
 
 from cirro.backup import engine
 from cirro.backup.note import BackupError, NOTE_VERSION, locked, read_note, write_note
-from cirro.backup.remote import GENERIC_DATA_TYPE, CirroRemote
+from cirro.backup.remote import GENERIC_DATA_TYPE, CirroRemote, NotInCirro
 from cirro.backup.scan import LOCK_NAME, NOTE_NAME, scan_folder
 from cirro.cli.cli import run
 from cirro.file_utils import get_checksum
@@ -40,7 +42,8 @@ def _text_rule(files):
 class FakeRemote:
     """
     Cirro on local disk. Uploads are copied and checksummed with the SDK's CRC64NVME code,
-    as S3 does. Has the same methods as cirro.backup.remote.CirroRemote.
+    as S3 does. Like Cirro, it takes files only until every expected one has
+    arrived, and keeps a deleted dataset's record. Has the same methods as cirro.backup.remote.CirroRemote.
     """
     def __init__(self, store: Path):
         self.store = store
@@ -71,28 +74,36 @@ class FakeRemote:
     def create_dataset(self, project_id, process_id, name, description, files):
         dataset_id = f'ds-{len(self.datasets)}'
         self.datasets[dataset_id] = {'project': project_id, 'process': process_id, 'name': name,
-                                     'description': description, 'expected': list(files), 'checksums': {}}
+                                     'description': description, 'expected': list(files), 'checksums': {},
+                                     'status': Status.PENDING}
         return dataset_id
 
     def upload(self, project_id, dataset_id, folder, files):
         if self.fail_upload_after is not None and len(self.uploads) >= self.fail_upload_after:
             raise ConnectionError('network went away')
+        dataset = self.datasets[dataset_id]
+        if dataset['status'] != Status.PENDING:
+            raise RuntimeError("Cannot upload files to a dataset that's already been created")
         self.uploads.append((dataset_id, list(files)))
         for rel in files:
             dst = self.store / dataset_id / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(Path(folder, rel), dst)
-            self.datasets[dataset_id]['checksums'][rel] = get_checksum(dst, 'CRC64NVME')
+            dataset['checksums'][rel] = get_checksum(dst, 'CRC64NVME')
+        if set(dataset['expected']) <= set(dataset['checksums']):
+            dataset['status'] = Status.COMPLETED
 
-    def dataset_exists(self, project_id, dataset_id):
-        return dataset_id in self.datasets
+    def delete(self, dataset_id):
+        self.datasets[dataset_id].update(status=Status.DELETED, checksums={})
 
-    def list_files(self, project_id, dataset_id):
-        return {rel: (self.store / dataset_id / rel).stat().st_size
-                for rel in self.datasets[dataset_id]['checksums']}
+    def dataset_status(self, project_id, dataset_id):
+        status = self.datasets[dataset_id]['status']
+        return None if status == Status.DELETED else status
 
     def checksum(self, project_id, dataset_id, path):
-        value = self.datasets[dataset_id]['checksums'].get(path)
+        if path not in self.datasets[dataset_id]['checksums']:
+            raise NotInCirro(path)
+        value = self.datasets[dataset_id]['checksums'][path]
         return ('CRC64NVME', value) if value else None
 
 
@@ -148,7 +159,7 @@ class TestCreate(BackupTestCase):
         self.write('a.txt', 'alpha')
         self.write('sub/b.txt', 'beta')
 
-        dataset_id = self.create(data_type=TEXT_TYPE)
+        dataset_id = self.create(data_type=TEXT_TYPE).dataset_id
 
         dataset = self.remote.datasets[dataset_id]
         self.assertEqual(dataset['expected'], ['a.txt', 'sub/b.txt'])
@@ -206,11 +217,11 @@ class TestCreate(BackupTestCase):
             self.write(f'f{i}.txt', str(i))
         self.remote.fail_upload_after = 1
         with patch.object(engine, 'UPLOAD_BATCH_FILES', 1):
-            with self.assertRaises(ConnectionError):
+            with self.assertRaisesRegex(BackupError, 'network went away\nRun `cirro backup create'):
                 self.create()
             self.write('late.txt', 'added after the dataset was created')
             self.remote.fail_upload_after = None
-            dataset_id = self.create()
+            dataset_id = self.create().dataset_id
 
         self.assertEqual(dataset_id, 'ds-0')
         self.assertEqual([files for _, files in self.remote.uploads], [['f0.txt'], ['f1.txt'], ['f2.txt']])
@@ -220,12 +231,74 @@ class TestCreate(BackupTestCase):
         self.write('a.txt', 'a')
         self.write('b.txt', 'b')
         self.remote.fail_upload_after = 0
-        with self.assertRaises(ConnectionError):
+        with self.assertRaisesRegex(BackupError, 'network went away\nRun `cirro backup create'):
             self.create()
         (self.folder / 'b.txt').unlink()
         self.remote.fail_upload_after = None
         with self.assertRaisesRegex(BackupError, 'starting with b.txt'):
             self.create()
+
+    def interrupt_after_upload(self):
+        """Stop `create` once Cirro has every file but before any is checked"""
+        with patch.object(engine, '_check', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.create()
+
+    def test_resumes_after_cirro_stopped_taking_files(self):
+        self.write('edited.txt', 'first')
+        self.write('gone.txt', 'deleted')
+        self.write('touched.txt', 'same')
+        self.interrupt_after_upload()
+        self.write('edited.txt', 'second version')
+        (self.folder / 'gone.txt').unlink()
+        os.utime(self.folder / 'touched.txt', ns=(1, 1))
+
+        result = self.create()
+
+        self.assertEqual(len(self.remote.uploads), 1)
+        self.assertEqual(result.outcomes, {'edited.txt': 'differs', 'touched.txt': 'match'})
+        self.assertEqual(result.missing, ['gone.txt'])
+        self.assertEqual(self.states(), {'edited.txt': 'changed', 'gone.txt': 'missing', 'touched.txt': 'synced'})
+
+    def test_resuming_into_a_deleted_dataset_says_how_to_start_again(self):
+        self.write('a.txt', 'a')
+        self.interrupt_after_upload()
+        self.remote.delete('ds-0')
+        with self.assertRaisesRegex(BackupError, 'was deleted in Cirro .* delete .*' + NOTE_NAME):
+            self.create()
+        (self.folder / NOTE_NAME).unlink()
+        self.assertEqual(self.create().dataset_id, 'ds-1')
+
+    def test_resuming_takes_the_same_settings_or_none(self):
+        self.write('a.txt', 'a')
+        self.interrupt_after_upload()
+        for setting, option in (({'project': 'Other'}, '--project'), ({'name': 'other'}, '--name'),
+                                ({'data_type': GENERIC_DATA_TYPE}, '--data-type'),
+                                ({'include_hidden': True}, '--include-hidden')):
+            with self.subTest(option), self.assertRaisesRegex(BackupError, f'different {option}'):
+                engine.create(self.remote, self.folder, say=self.say, **setting)
+        result = engine.create(self.remote, self.folder, project=PROJECT[0], name='run1', data_type='Text files',
+                               say=self.say)
+        self.assertEqual(result.outcomes, {'a.txt': 'match'})
+
+    def test_a_file_edited_during_the_upload_is_reported(self):
+        self.write('a.txt', 'first')
+        upload = self.remote.upload
+
+        def upload_then_edit(*args):
+            upload(*args)
+            self.write('a.txt', 'second version')
+
+        with patch.object(self.remote, 'upload', upload_then_edit):
+            result = self.create()
+        self.assertEqual(result.paths('changed'), ['a.txt'])
+        self.assertEqual(self.states(), {'a.txt': 'changed'})
+
+    def test_a_user_without_a_name_can_finish(self):
+        self.write('a.txt', 'a')
+        with patch('getpass.getuser', side_effect=KeyError('uid not found')):
+            self.create()
+        self.assertEqual(read_note(self.folder).dataset['uploaded_by'], str(os.getuid()))
 
 
 class TestStatus(BackupTestCase):
@@ -256,7 +329,7 @@ class TestVerify(BackupTestCase):
         super().setUp()
         self.write('a.txt', 'alpha')
         self.write('b.txt', 'beta')
-        self.first = self.create()
+        self.first = self.create().dataset_id
 
     def test_reports_differences_and_missing_files(self):
         self.remote.datasets[self.first]['checksums']['a.txt'] = 'AAAAAAAAAAA='
@@ -264,7 +337,7 @@ class TestVerify(BackupTestCase):
 
         result = engine.verify(self.remote, self.folder, say=self.say)
 
-        self.assertEqual(result.differs, ['a.txt'])
+        self.assertEqual(result.paths('differs'), ['a.txt'])
         self.assertEqual(result.missing, ['b.txt'])
         self.assertEqual(self.states()['a.txt'], 'changed')
 
@@ -272,42 +345,23 @@ class TestVerify(BackupTestCase):
         self.remote.datasets[self.first]['checksums']['b.txt'] = 'AAAAAAAAAAA='
         with patch.object(engine, 'CHECK_BATCH_FILES', 1):
             result = engine.verify(self.remote, self.folder, say=self.say)
-        self.assertEqual(result.outcomes, {'match': 1, 'differs': 1})
+        self.assertEqual(result.outcomes, {'a.txt': 'match', 'b.txt': 'differs'})
         self.assertEqual(self.states(), {'a.txt': 'synced', 'b.txt': 'changed'})
 
-    def test_stops_when_a_dataset_was_deleted_in_cirro(self):
-        del self.remote.datasets[self.first]
-        with self.assertRaisesRegex(BackupError, 'no longer exists in Cirro'):
+    def test_stops_when_the_dataset_was_deleted_in_cirro(self):
+        self.remote.delete(self.first)
+        with self.assertRaisesRegex(BackupError, 'was deleted in Cirro'):
             engine.verify(self.remote, self.folder, say=self.say)
 
-    def app_note(self, *update_ids):
-        backups = [{'dataset_id': dataset_id, 'project_id': PROJECT[0], 'project_name': PROJECT[1],
-                    'dataset_name': 'run1', 'process_id': GENERIC_DATA_TYPE, 'update_number': i,
-                    'uploaded_at': '2026-11-01T00:00:00+00:00'}
-                   for i, dataset_id in enumerate([self.first, *update_ids])]
-        (self.folder / NOTE_NAME).write_text(json.dumps({
-            'version': 3, 'backups': backups, 'deleted': {},
-            'offloaded': {'gone.txt': {'size': 3, 'dataset_id': self.first}}}))
-
-    def test_converts_a_note_from_the_uploader_app(self):
-        self.app_note()
-        with self.assertRaisesRegex(BackupError, 'Run `cirro backup verify`'):
-            self.states()
-
-        engine.verify(self.remote, self.folder, say=self.say)
-
-        note = read_note(self.folder)
-        self.assertEqual(note.dataset['id'], self.first)
-        self.assertEqual(self.states(), {'a.txt': 'synced', 'b.txt': 'synced', 'gone.txt': 'freed'})
-
-    def test_app_backups_with_updates_are_refused(self):
-        self.app_note('ds-update')
-        with self.assertRaisesRegex(BackupError, 'with updates'):
-            engine.verify(self.remote, self.folder, say=self.say)
+    def test_a_file_gone_from_cirro_is_not_synced(self):
+        del self.remote.datasets[self.first]['checksums']['a.txt']
+        result = engine.verify(self.remote, self.folder, say=self.say)
+        self.assertEqual(result.outcomes, {'a.txt': 'absent', 'b.txt': 'match'})
+        self.assertEqual(self.states(), {'a.txt': 'changed', 'b.txt': 'synced'})
 
     def test_unfinished_upload_must_be_finished_first(self):
         note = read_note(self.folder)
-        note.pending = {'files': [], 'uploaded': {}}
+        note.pending = {'files': {}, 'uploaded': {}}
         write_note(self.folder, note)
         with self.assertRaisesRegex(BackupError, 'cirro backup create'):
             engine.verify(self.remote, self.folder, say=self.say)
@@ -318,6 +372,31 @@ class TestNote(BackupTestCase):
         (self.folder / NOTE_NAME).write_text(json.dumps({'version': NOTE_VERSION + 1}))
         with self.assertRaisesRegex(BackupError, 'newer version'):
             read_note(self.folder)
+
+    def test_notes_from_the_uploader_app_are_left_alone(self):
+        self.write('a.txt', 'a')
+        app_note = json.dumps({'version': 3, 'backups': [{'dataset_id': 'ds-app'}]})
+        (self.folder / NOTE_NAME).write_text(app_note)
+        for command in (self.create, self.states, lambda: engine.verify(self.remote, self.folder, say=self.say)):
+            with self.assertRaisesRegex(BackupError, 'Cirro Uploader app'):
+                command()
+        self.assertEqual((self.folder / NOTE_NAME).read_text(), app_note)
+
+    def test_the_lock_file_is_shared_with_those_who_can_write_to_the_folder(self):
+        self.folder.chmod(0o770)
+        with locked(self.folder):
+            pass
+        self.assertEqual(stat.S_IMODE((self.folder / LOCK_NAME).stat().st_mode), 0o660)
+
+    def test_lock_problems_say_what_is_wrong(self):
+        with patch('fcntl.lockf', side_effect=OSError(errno.ENOLCK, 'No locks available')):
+            with self.assertRaisesRegex(BackupError, 'No locks available'):
+                with locked(self.folder):
+                    pass
+        with patch('os.open', side_effect=PermissionError(errno.EACCES, 'Permission denied')):
+            with self.assertRaisesRegex(BackupError, 'needs to write to the folder'):
+                with locked(self.folder):
+                    pass
 
     def test_a_second_process_cant_take_the_lock(self):
         holder = subprocess.Popen(
@@ -380,6 +459,40 @@ class TestCli(BackupTestCase):
         self.assertEqual(result.exit_code, 1)
         self.assertIn("isn't inside a backed-up folder", result.output)
 
+    def test_the_resume_command_it_suggests_works(self):
+        self.write('a.txt', 'alpha')
+        self.remote.fail_upload_after = 0
+        result = self.invoke('create', str(self.folder), '--project', 'Genomics')
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn('network went away', result.output)
+        command = result.output.split('`')[1]
+        self.assertIn(command, self.invoke('status', str(self.folder)).output)
+
+        self.remote.fail_upload_after = None
+        result = self.invoke(*command.split()[2:])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn('1 match Cirro by checksum', result.output)
+
+    def test_a_new_backup_needs_a_project(self):
+        self.write('a.txt', 'alpha')
+        result = self.invoke('create', str(self.folder))
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn('--project', result.output)
+        self.assertFalse((self.folder / NOTE_NAME).exists())
+
+    def test_failures_and_differences_are_spelled_out(self):
+        self.write('a.txt', 'alpha')
+        self.create()
+        self.remote.datasets['ds-0']['checksums']['a.txt'] = 'AAAAAAAAAAA='
+        result = self.invoke('verify', str(self.folder))
+        self.assertIn('1 files differ from Cirro:\n  a.txt\n', result.output)
+
+        error = ClientError({'Error': {'Code': '503', 'Message': 'Slow Down'}}, 'HeadObject')
+        with patch.object(self.remote, 'checksum', side_effect=error):
+            result = self.invoke('verify', str(self.folder))
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn('Slow Down', result.output)
+
 
 class TestCirroRemote(BackupTestCase):
     def test_upload_goes_through_the_sdk(self):
@@ -405,7 +518,7 @@ class TestCirroRemote(BackupTestCase):
         def get_file_stats(bucket, key):
             rel = key.removeprefix('datasets/ds-0/')
             if bucket != 'bucket' or rel not in stats:
-                raise ClientError({'Error': {'Code': '404'}}, 'HeadObject')
+                raise ClientError({'Error': {'Code': '403'}}, 'HeadObject')  # S3's answer without list access
             return stats[rel]
 
         cirro = MagicMock()
@@ -414,7 +527,17 @@ class TestCirroRemote(BackupTestCase):
             s3_client.return_value.get_file_stats.side_effect = get_file_stats
             remote = CirroRemote(cirro)
             found = [remote.checksum(PROJECT[0], 'ds-0', path)
-                     for path in ('whole.txt', 'parts.txt', 'old.txt', 'absent.txt')]
+                     for path in ('whole.txt', 'parts.txt', 'old.txt')]
+            with self.assertRaises(NotInCirro):
+                remote.checksum(PROJECT[0], 'ds-0', 'absent.txt')
 
-        self.assertEqual(found, [('CRC64NVME', 'AAA='), None, None, None])
+        self.assertEqual(found, [('CRC64NVME', 'AAA='), None, None])
         s3_client.assert_called_once()
+
+    def test_a_deleted_dataset_has_no_status(self):
+        cirro = MagicMock()
+        remote = CirroRemote(cirro)
+        for status, expected in ((Status.PENDING, Status.PENDING), (Status.COMPLETED, Status.COMPLETED),
+                                 (Status.DELETE, None), (Status.DELETING, None), (Status.DELETED, None)):
+            cirro.datasets.get.return_value = SimpleNamespace(status=status)
+            self.assertEqual(remote.dataset_status(PROJECT[0], 'ds-0'), expected)

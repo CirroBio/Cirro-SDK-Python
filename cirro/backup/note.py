@@ -17,7 +17,7 @@ from typing import Dict, Optional, Iterator
 from cirro.backup.scan import NOTE_NAME, LOCK_NAME
 
 NOTE_VERSION = 4
-# Written by the Cirro Uploader app for Open OnDemand before the engine moved into the SDK
+# Written by the Cirro Uploader app for Open OnDemand, in a layout of its own
 APP_NOTE_VERSION = 3
 ABOUT = ("Where this folder is backed up in Cirro, written by `cirro backup`. "
          "Files are only ever deleted after their checksum matches Cirro.")
@@ -39,7 +39,7 @@ class Note:
     files: Dict[str, Dict] = field(default_factory=dict)
     # path -> {"size", ...}: files deleted here because Cirro holds them
     freed: Dict[str, Dict] = field(default_factory=dict)
-    # The upload while it hasn't finished: {"files": [...], "uploaded": {path: fp}}
+    # The upload while it hasn't finished: {"files": {path: size}, "uploaded": {path: fp}}
     pending: Optional[Dict] = None
 
 
@@ -56,7 +56,7 @@ def find_root(path: Path) -> Path:
     raise BackupError(f"{path} isn't inside a backed-up folder. Back it up with `cirro backup create`.")
 
 
-def read_raw(root: Path) -> Dict:
+def read_note(root: Path) -> Note:
     path = note_path(root)
     try:
         raw = json.loads(path.read_text())
@@ -64,46 +64,17 @@ def read_raw(root: Path) -> Dict:
         raise BackupError(f"Can't read {path}: {err}")
     if not isinstance(raw, dict) or not isinstance(raw.get('version'), int):
         raise BackupError(f"{path} isn't a backup note")
-    return raw
-
-
-def read_note(root: Path) -> Note:
-    raw = read_raw(root)
     version = raw['version']
     if version == APP_NOTE_VERSION:
-        raise BackupError(f"{root} was backed up by the Cirro Uploader app. "
-                          "Run `cirro backup verify` once to bring its note up to date.")
+        raise BackupError(f"{root} was backed up by the Cirro Uploader app; `cirro backup` can't read its backups. "
+                          "Use the app for this folder.")
     if version != NOTE_VERSION:
-        raise BackupError(f"{note_path(root)} was written by a newer version of cirro; upgrade with "
+        raise BackupError(f"{path} was written by a newer version of cirro; upgrade with "
                           "'pip install cirro --upgrade'")
     try:
         return Note(**{k: raw[k] for k in Note.__dataclass_fields__ if k in raw})
     except TypeError as err:
-        raise BackupError(f"{note_path(root)} is incomplete: {err}")
-
-
-def from_app_note(raw: Dict) -> Note:
-    """
-    A note from the app's version-3 note. It lists the dataset and freed files but not the
-    files backed up, so `files` is left for the caller to fill from Cirro.
-    """
-    backups = [b for b in raw.get('backups', []) if isinstance(b, dict) and b.get('uploaded_at')]
-    if not backups:
-        raise BackupError("This folder's note from the Cirro Uploader app lists no finished backup")
-    if len(backups) > 1:
-        raise BackupError("This folder was backed up by the Cirro Uploader app with updates, which "
-                          "`cirro backup` can't convert: a backup here is a single dataset")
-    backup = backups[0]
-    return Note(
-        project_id=backup['project_id'],
-        project_name=backup.get('project_name') or backup['project_id'],
-        process_id=backup['process_id'],
-        dataset={'id': backup['dataset_id'], 'name': backup.get('dataset_name'),
-                 'uploaded_at': backup['uploaded_at'], 'uploaded_by': backup.get('uploaded_by')},
-        include_hidden=raw.get('include_hidden_dirs') is True,
-        freed={path: {'size': v.get('size'), 'freed_at': v.get('freed_at'), 'freed_by': v.get('freed_by')}
-               for path, v in (raw.get('offloaded') or {}).items() if isinstance(v, dict)}
-    )
+        raise BackupError(f"{path} is incomplete: {err}")
 
 
 def write_note(root: Path, note: Note):
@@ -116,6 +87,16 @@ def write_note(root: Path, note: Note):
     os.replace(tmp, path)
 
 
+def _open_lock(path: Path) -> int:
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return os.open(path, os.O_RDWR)
+    # Locking needs write access, so whoever can write to the folder can write to its lock file
+    os.fchmod(fd, path.parent.stat().st_mode & 0o666)
+    return fd
+
+
 @contextmanager
 def locked(root: Path) -> Iterator[None]:
     """
@@ -123,12 +104,18 @@ def locked(root: Path) -> Iterator[None]:
 
     fcntl.lockf locks are forwarded to the server on NFS, so they hold across cluster nodes.
     """
-    fd = os.open(Path(root, LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o644)
+    lock_path = Path(root, LOCK_NAME)
+    try:
+        fd = _open_lock(lock_path)
+    except OSError as err:
+        raise BackupError(f"Can't open {lock_path}: {err.strerror}. This command needs to write to the folder.")
     try:
         try:
             fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except (BlockingIOError, PermissionError):  # POSIX allows either for a lock held elsewhere
             raise BackupError(f"Another cirro backup command is working on {root}; try again when it finishes")
+        except OSError as err:
+            raise BackupError(f"Can't lock {lock_path}: {err.strerror}")
         yield
     finally:
         os.close(fd)

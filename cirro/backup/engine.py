@@ -2,16 +2,17 @@
 Back up a folder to Cirro as one dataset and keep track of it: create, verify and status.
 """
 import getpass
-from collections import Counter
+import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
-from cirro.backup.note import (APP_NOTE_VERSION, BackupError, Note, find_root, from_app_note, locked, note_path,
-                               read_note, read_raw, write_note)
-from cirro.backup.remote import GENERIC_DATA_TYPE, CirroRemote
+from cirro_api_client.v1.models import Process, Status
+
+from cirro.backup.note import BackupError, Note, find_root, locked, note_path, read_note, write_note
+from cirro.backup.remote import GENERIC_DATA_TYPE, REMOTE_ERRORS, CirroRemote, NotInCirro
 from cirro.backup.scan import Scan, fingerprint, scan_folder
 from cirro.file_utils import get_checksum
 
@@ -37,12 +38,16 @@ class FolderStatus:
 
 
 @dataclass
-class VerifyResult:
+class CheckResult:
     root: Path
-    outcomes: Counter = field(default_factory=Counter)  # match, differs, unavailable, changed
-    missing: List[str] = field(default_factory=list)
-    differs: List[str] = field(default_factory=list)
+    dataset_id: str
+    # path -> match, differs, unavailable, absent or changed (see `compare` and `_check`)
+    outcomes: Dict[str, str] = field(default_factory=dict)
+    missing: List[str] = field(default_factory=list)  # backed up, but no longer in the folder
     new: int = 0
+
+    def paths(self, outcome: str) -> List[str]:
+        return sorted(p for p, found in self.outcomes.items() if found == outcome)
 
 
 def compare(path: Path, fp: List[int], remote: Optional[Tuple[str, str]]) -> str:
@@ -65,19 +70,27 @@ def compare(path: Path, fp: List[int], remote: Optional[Tuple[str, str]]) -> str
     return 'match' if local == value else 'differs'
 
 
-def _compare_batches(remote: CirroRemote, root: Path, note: Note,
-                     fps: Dict[str, List[int]]) -> Iterator[List[Tuple[str, str]]]:
+def _check(remote: CirroRemote, root: Path, note: Note, fps: Dict[str, List[int]],
+           result: CheckResult) -> Iterator[int]:
     """
-    Compare each of these files with its copy in Cirro, `remote.threads` at a time. Yields
-    (path, outcome) pairs a batch at a time, so stopping early only waits for one batch.
+    Compare each of these files with its copy in Cirro, `remote.threads` at a time, and record
+    the outcomes in `note` and `result`: those of `compare`, or "absent" if Cirro has no such file.
+    Yields how many are done after each batch, so stopping early only waits for one batch.
     """
     def check(rel: str) -> Tuple[str, str]:
-        return rel, compare(root / rel, fps[rel], remote.checksum(note.project_id, note.dataset['id'], rel))
+        try:
+            checksum = remote.checksum(note.project_id, note.dataset['id'], rel)
+        except NotInCirro:
+            return rel, 'absent'
+        return rel, compare(root / rel, fps[rel], checksum)
 
     paths = sorted(fps)
     with ThreadPoolExecutor(max_workers=remote.threads) as executor:
         for start in range(0, len(paths), CHECK_BATCH_FILES):
-            yield list(executor.map(check, paths[start:start + CHECK_BATCH_FILES]))
+            for rel, outcome in executor.map(check, paths[start:start + CHECK_BATCH_FILES]):
+                result.outcomes[rel] = outcome
+                note.files[rel]['fp'] = fps[rel] if outcome == 'match' else None
+            yield len(result.outcomes)
 
 
 def file_states(scan: Scan, note: Note) -> Dict[str, str]:
@@ -125,6 +138,13 @@ def _read_sample_sheet(folder: Path) -> Optional[str]:
     return path.read_text() if path.is_file() else None
 
 
+def _named_data_type(types: List[Process], name_or_id: str) -> Process:
+    for data_type in types:
+        if name_or_id in (data_type.id, data_type.name):
+            return data_type
+    raise BackupError(f"No data type named {name_or_id!r}")
+
+
 def choose_data_type(remote: CirroRemote, folder: Path, files: List[str], data_type: Optional[str], say: Say) -> str:
     """
     The data type for a new backup: the one named, checked against its file rules, or the one
@@ -133,9 +153,7 @@ def choose_data_type(remote: CirroRemote, folder: Path, files: List[str], data_t
     """
     types = remote.data_types()
     if data_type:
-        chosen = next((t for t in types if data_type in (t.id, t.name)), None)
-        if chosen is None:
-            raise BackupError(f"No data type named {data_type!r}")
+        chosen = _named_data_type(types, data_type)
         _, error = remote.check_file_rules(chosen.id, files, _read_sample_sheet(folder))
         if error:
             raise BackupError(f"These files don't fit {chosen.name}: {error}")
@@ -160,13 +178,13 @@ def choose_data_type(remote: CirroRemote, folder: Path, files: List[str], data_t
     return GENERIC_DATA_TYPE
 
 
-def create(remote: CirroRemote, folder: Path, project: str, name: Optional[str] = None,
+def create(remote: CirroRemote, folder: Path, project: Optional[str] = None, name: Optional[str] = None,
            data_type: Optional[str] = None, description: str = '', include_hidden: bool = False,
-           say: Say = print) -> str:
+           say: Say = print) -> CheckResult:
     """
-    Upload every file in `folder` as a new dataset and write the folder's note.
-    Run again after an interruption, it uploads the rest of the same files.
-    Returns the dataset's ID.
+    Upload every file in `folder` as a new dataset, check each one's checksum and write the
+    folder's note. Run again after an interruption, it uploads the rest of the same files;
+    the settings were fixed when the dataset was created, so none are needed then.
     """
     folder = Path(folder).resolve()
     if not folder.is_dir():
@@ -180,113 +198,145 @@ def create(remote: CirroRemote, folder: Path, project: str, name: Optional[str] 
             note = read_note(folder)
             if note.pending is None:
                 raise BackupError(f"{folder} is already backed up to dataset {note.dataset['id']}")
-            say(f"Resuming the upload into dataset {note.dataset['id']}")
+            _refuse_other_settings(remote, note, project, name, data_type, include_hidden)
+            say(f"Resuming the upload into dataset {note.dataset['name']} ({note.dataset['id']}) "
+                f"in project {note.project_name}")
         else:
-            scan = scan_folder(folder, include_hidden)
-            files = sorted(scan.files)
-            if not files:
-                raise BackupError(f"{folder} has no files to back up")
-            if scan.problems:
-                say(f"{len(scan.problems):,} items can't be backed up (see `cirro backup status --files`)")
-            project_id, project_name = remote.find_project(project)
-            process_id = choose_data_type(remote, folder, files, data_type, say)
-            name = name or folder.name
-            dataset_id = remote.create_dataset(project_id, process_id, name, description, files)
-            say(f"Created dataset {name} ({dataset_id})")
-            note = Note(project_id=project_id, project_name=project_name, process_id=process_id,
-                        dataset={'id': dataset_id, 'name': name, 'uploaded_at': None, 'uploaded_by': None},
-                        include_hidden=include_hidden, pending={'files': files, 'uploaded': {}})
-            write_note(folder, note)
-        _finish_upload(remote, folder, note, say)
-        return note.dataset['id']
+            if not project:
+                raise BackupError("A new backup needs a project: name one with --project")
+            note = _start(remote, folder, project, name or folder.name, data_type, description, include_hidden, say)
+        try:
+            return _finish_upload(remote, folder, note, say)
+        except REMOTE_ERRORS as err:
+            raise BackupError(f"The upload into dataset {note.dataset['id']} didn't finish: {err}\n"
+                              f"Run `cirro backup create {folder}` to continue it.") from err
 
 
-def _finish_upload(remote: CirroRemote, root: Path, note: Note, say: Say):
+def _start(remote: CirroRemote, folder: Path, project: str, name: str, data_type: Optional[str],
+           description: str, include_hidden: bool, say: Say) -> Note:
+    """Create the dataset for a new backup and write the note that lets its upload resume."""
+    scan = scan_folder(folder, include_hidden)
+    files = sorted(scan.files)
+    if not files:
+        raise BackupError(f"{folder} has no files to back up")
+    if scan.problems:
+        say(f"{len(scan.problems):,} items can't be backed up (see `cirro backup status --files`)")
+    project_id, project_name = remote.find_project(project)
+    process_id = choose_data_type(remote, folder, files, data_type, say)
+    dataset_id = remote.create_dataset(project_id, process_id, name, description, files)
+    say(f"Created dataset {name} ({dataset_id})")
+    note = Note(project_id=project_id, project_name=project_name, process_id=process_id,
+                dataset={'id': dataset_id, 'name': name, 'uploaded_at': None, 'uploaded_by': None},
+                include_hidden=include_hidden,
+                pending={'files': {p: scan.files[p][0] for p in files}, 'uploaded': {}})
+    write_note(folder, note)
+    return note
+
+
+def _refuse_other_settings(remote: CirroRemote, note: Note, project: Optional[str], name: Optional[str],
+                           data_type: Optional[str], include_hidden: bool):
+    """A resumed upload keeps the settings its dataset was created with: refuse different ones."""
+    different = []
+    if project and project not in (note.project_id, note.project_name):
+        different.append('--project')
+    if name and name != note.dataset['name']:
+        different.append('--name')
+    if data_type and _named_data_type(remote.data_types(), data_type).id != note.process_id:
+        different.append('--data-type')
+    if include_hidden and not note.include_hidden:
+        different.append('--include-hidden')
+    if different:
+        raise BackupError(f"An upload of this folder into dataset {note.dataset['name']} ({note.dataset['id']}) in "
+                          f"project {note.project_name} hasn't finished, and it was started with a different "
+                          f"{', '.join(different)}. Leave that out to continue the upload.")
+
+
+def _finish_upload(remote: CirroRemote, root: Path, note: Note, say: Say) -> CheckResult:
+    """Upload the files not sent yet, check each one's checksum, then record the upload as done."""
+    files = note.pending['files']
+    dataset_id = note.dataset['id']
+    scan = scan_folder(root, note.include_hidden)
+    here = {p: scan.files[p] for p in files if p in scan.files}
+    status = remote.dataset_status(note.project_id, dataset_id)
+    if status is None:
+        raise BackupError(f"Dataset {note.dataset['name']} ({dataset_id}) was deleted in Cirro before its upload "
+                          f"finished. To start again with a new dataset, delete {note_path(root)} first.")
+    # Cirro stops taking files once every listed one has arrived, so past PENDING there is
+    # nothing left to send: files edited since then show up as different in the check below
+    if status == Status.PENDING:
+        _upload_rest(remote, root, note, here, say)
+
+    note.files = {p: {'size': here[p][0] if p in here else size, 'fp': None} for p, size in files.items()}
+    result = CheckResult(root=root, dataset_id=dataset_id, missing=sorted(files.keys() - here.keys()))
+    for done in _check(remote, root, note, here, result):
+        say(f"Checked {done:,} of {len(here):,} files")
+    note.dataset.update(uploaded_at=datetime.now(timezone.utc).isoformat(timespec='seconds'),
+                        uploaded_by=_local_user())
+    note.pending = None
+    write_note(root, note)
+    return result
+
+
+def _upload_rest(remote: CirroRemote, root: Path, note: Note, here: Dict[str, List[int]], say: Say):
     """
-    Upload the files not sent yet, check each one's checksum, then record the upload as done.
+    Upload the files not sent yet, and any that changed since they were sent.
 
     Cirro ingests a dataset once every file listed at its creation has arrived, so the list
     can't change: a listed file that has gone stops the upload.
     """
-    pending = note.pending
-    dataset_id = note.dataset['id']
-    scan = scan_folder(root, note.include_hidden)
-    gone = [p for p in pending['files'] if p not in scan.files]
+    files, uploaded = note.pending['files'], note.pending['uploaded']
+    gone = [p for p in files if p not in here]
     if gone:
-        raise BackupError(f"{len(gone):,} files listed when dataset {dataset_id} was created are no longer here, "
-                          f"starting with {gone[0]}. Cirro waits for every listed file: put them back, then "
+        raise BackupError(f"{len(gone):,} files listed when dataset {note.dataset['id']} was created are no longer "
+                          f"here, starting with {gone[0]}. Cirro waits for every listed file: put them back, then "
                           "run the command again.")
 
-    # A file sent earlier is sent again if it changed since
-    todo = [p for p in pending['files'] if pending['uploaded'].get(p) != scan.files[p]]
-    total = len(pending['files'])
+    todo = [p for p in files if uploaded.get(p) != here[p]]
+    total = len(files)
     if len(todo) < total:
         say(f"{total - len(todo):,} of {total:,} files were already uploaded")
     for start in range(0, len(todo), UPLOAD_BATCH_FILES):
         batch = todo[start:start + UPLOAD_BATCH_FILES]
-        remote.upload(note.project_id, dataset_id, root, batch)
+        remote.upload(note.project_id, note.dataset['id'], root, batch)
         for rel in batch:
-            pending['uploaded'][rel] = scan.files[rel]
+            uploaded[rel] = here[rel]
         write_note(root, note)
         say(f"Uploaded {total - len(todo) + start + len(batch):,} of {total:,} files")
 
-    outcomes = Counter()
-    for batch in _compare_batches(remote, root, note, pending['uploaded']):
-        for rel, outcome in batch:
-            fp = pending['uploaded'][rel]
-            outcomes[outcome] += 1
-            note.files[rel] = {'size': fp[0], 'fp': fp if outcome == 'match' else None}
-    note.dataset.update(uploaded_at=datetime.now(timezone.utc).isoformat(timespec='seconds'),
-                        uploaded_by=getpass.getuser())
-    note.pending = None
-    write_note(root, note)
-    say(f"Uploaded {total:,} files; {describe(outcomes)}")
+
+def _local_user() -> str:
+    try:
+        return getpass.getuser()
+    except (KeyError, OSError):  # a container's user may have no name
+        return str(os.getuid())
 
 
-def describe(outcomes: Counter) -> str:
-    labels = (('match', 'match Cirro by checksum'), ('differs', "don't match Cirro"),
-              ('unavailable', 'have no checksum in Cirro'), ('changed', 'changed while being checked'))
-    return ', '.join(f"{outcomes[key]:,} {label}" for key, label in labels if outcomes[key]) or 'nothing to check'
-
-
-def verify(remote: CirroRemote, path: Path, say: Say = print) -> VerifyResult:
+def verify(remote: CirroRemote, path: Path, say: Say = print) -> CheckResult:
     """
     Compare the checksum of each file under `path` with its copy in Cirro, and record
     the result in the note.
     """
     root = find_root(path)
     with locked(root):
-        raw = read_raw(root)
-        converting = raw['version'] == APP_NOTE_VERSION
-        note = from_app_note(raw) if converting else read_note(root)
+        note = read_note(root)
         dataset_id = note.dataset['id']
         if note.pending:
             raise BackupError(f"The upload into dataset {dataset_id} didn't finish; "
                               f"run `cirro backup create {root}` to finish it first")
-        if not remote.dataset_exists(note.project_id, dataset_id):
-            raise BackupError(f"This folder's dataset, {note.dataset['name']} ({dataset_id}), "
-                              "no longer exists in Cirro")
-        if converting:
-            # The app's note doesn't list the files backed up: take them from Cirro
-            note.files = {rel: {'size': size, 'fp': None}
-                          for rel, size in remote.list_files(note.project_id, dataset_id).items()}
-            write_note(root, note)
-            say("Converted this folder's note from the Cirro Uploader app")
+        if remote.dataset_status(note.project_id, dataset_id) is None:
+            raise BackupError(f"This folder's dataset, {note.dataset['name']} ({dataset_id}), was deleted in Cirro")
 
         scan = scan_folder(root, note.include_hidden)
         sub = _subpath(root, path)
-        result = VerifyResult(root=root)
         backed_up = [p for p in note.files if _under(p, sub)]
-        result.missing = sorted(p for p in backed_up if p not in scan.files and p not in note.freed)
         here = {p: scan.files[p] for p in backed_up if p in scan.files}
+        result = CheckResult(
+            root=root,
+            dataset_id=dataset_id,
+            missing=sorted(p for p in backed_up if p not in scan.files and p not in note.freed),
+            new=sum(1 for p in scan.files if p not in note.files and _under(p, sub))
+        )
         say(f"Checking {len(here):,} files against Cirro")
-        for batch in _compare_batches(remote, root, note, here):
-            for rel, outcome in batch:
-                result.outcomes[outcome] += 1
-                if outcome == 'differs':
-                    result.differs.append(rel)
-                if outcome != 'changed':  # changed while being read: leave it for the next check
-                    note.files[rel]['fp'] = here[rel] if outcome == 'match' else None
+        for _ in _check(remote, root, note, here, result):
             write_note(root, note)
-        result.new = sum(1 for p in scan.files if p not in note.files and _under(p, sub))
         return result
