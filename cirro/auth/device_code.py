@@ -40,9 +40,9 @@ def _build_token_persistence(location: str, fallback_to_plaintext=False):
     except Exception:
         if not fallback_to_plaintext:
             raise
-        from msal_extensions import FilePersistence
+        from cirro.auth.atomic_persistence import AtomicFilePersistence
         logger.debug("Encryption unavailable. Opting in to plain text.")
-        return FilePersistence(location)
+        return AtomicFilePersistence(location)
 
 
 def _initialize_auth_flow(client_id: str, auth_endpoint: str) -> DeviceTokenResponse:
