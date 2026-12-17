@@ -31,6 +31,7 @@ class Scan:
     files: Dict[str, List[int]] = field(default_factory=dict)  # relative path -> fingerprint
     hidden_dirs: List[str] = field(default_factory=list)  # hidden folders left out of the backup
     problems: Dict[str, str] = field(default_factory=dict)  # relative path -> why it can't be backed up
+    nested_backups: List[str] = field(default_factory=list)  # folders inside that have their own backup
 
 
 def scan_folder(folder: Path, include_hidden: bool = False) -> Scan:
@@ -48,6 +49,8 @@ def scan_folder(folder: Path, include_hidden: bool = False) -> Scan:
     for dirpath, dirnames, filenames in os.walk(folder, onerror=on_error, followlinks=False):
         here = Path(dirpath)
         rel_dir = here.relative_to(folder)
+        if rel_dir.parts and NOTE_NAME in filenames:
+            out.nested_backups.append(rel_dir.as_posix())
         for name in list(dirnames):
             rel = (rel_dir / name).as_posix()
             if is_ignored(name):

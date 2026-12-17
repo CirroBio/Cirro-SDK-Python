@@ -19,6 +19,7 @@ from cirro.backup.note import BackupError
 from cirro.cirro_client import CirroApi
 from cirro.clients.s3 import S3Client
 from cirro.config import Constants
+from cirro.file_utils import download_directory
 from cirro.models.file import FileAccessContext
 
 # Cirro's data type for files of any kind
@@ -28,6 +29,8 @@ DELETED_STATUSES = (Status.DELETE, Status.DELETING, Status.DELETED)
 # What a call to Cirro or S3 raises when the network, the sign-in or the service fails; the SDK
 # raises RuntimeError for failed uploads and expired sign-ins
 REMOTE_ERRORS = (CirroException, UnexpectedStatus, httpx.HTTPError, BotoCoreError, ClientError, OSError, RuntimeError)
+# More than any dataset holds: the SDK's default listing stops at 100,000 files
+LISTING_LIMIT = 100_000_000
 
 
 class NotInCirro(Exception):
@@ -88,6 +91,33 @@ class CirroRemote:
         except NotFoundException:
             return None
         return None if dataset is None or dataset.status in DELETED_STATUSES else dataset.status
+
+    def dataset_creator(self, project_id: str, dataset_id: str) -> str:
+        return self._cirro.datasets.get(project_id, dataset_id).created_by
+
+    def retention_days(self, project_id: str) -> int:
+        """How long the project keeps a deleted dataset's files before erasing them"""
+        return self._cirro.projects.get(project_id).settings.retention_policy_days
+
+    def find_dataset(self, dataset_id: str) -> Tuple[str, Status]:
+        """(project ID, status) of a dataset known only by its ID"""
+        for project in self._cirro.projects.list():
+            status = self.dataset_status(project.id, dataset_id)
+            if status is not None:
+                return project.id, status
+        raise BackupError(f"No dataset {dataset_id} in any project you can see")
+
+    def list_files(self, project_id: str, dataset_id: str) -> Dict[str, int]:
+        """Size of each file in an ingested dataset, by path within the backed-up folder"""
+        listing = self._cirro.datasets.get_assets_listing(project_id, dataset_id, file_limit=LISTING_LIMIT)
+        return {f.normalized_path: f.size for f in listing.files}
+
+    def download(self, project_id: str, dataset_id: str, files: List[str], folder: Path) -> Dict[str, Path]:
+        """Download these files of the dataset under `folder`; returns where each one went"""
+        location, s3_client = self._dataset_files(project_id, dataset_id)
+        paths = download_directory(str(folder), files, s3_client, location.bucket, f'{location.prefix}/data',
+                                   threads=self.threads)
+        return dict(zip(files, paths))
 
     def checksum(self, project_id: str, dataset_id: str, path: str) -> Optional[Tuple[str, str]]:
         """

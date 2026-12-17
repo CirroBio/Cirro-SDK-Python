@@ -9,6 +9,7 @@ checksum with Cirro at that moment.
 import fcntl
 import json
 import os
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
@@ -84,7 +85,20 @@ def write_note(root: Path, note: Note):
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     with os.fdopen(fd, 'w') as handle:
         json.dump({'about': ABOUT, 'version': NOTE_VERSION, **asdict(note)}, handle, indent=1)
+        handle.flush()
+        os.fsync(handle.fileno())
     os.replace(tmp, path)
+    # The note records which files were freed, so the rename must survive a power cut too
+    folder_fd = os.open(root, os.O_RDONLY)
+    try:
+        os.fsync(folder_fd)
+    finally:
+        os.close(folder_fd)
+
+
+# fcntl locks belong to a process, so threads in one process (as in the app) also take one of these
+_THREAD_LOCKS: Dict[Path, threading.Lock] = {}
+_THREAD_LOCKS_LOCK = threading.Lock()
 
 
 def _open_lock(path: Path) -> int:
@@ -104,7 +118,20 @@ def locked(root: Path) -> Iterator[None]:
 
     fcntl.lockf locks are forwarded to the server on NFS, so they hold across cluster nodes.
     """
-    lock_path = Path(root, LOCK_NAME)
+    lock_path = Path(root, LOCK_NAME).resolve()
+    with _THREAD_LOCKS_LOCK:
+        thread_lock = _THREAD_LOCKS.setdefault(lock_path, threading.Lock())
+    if not thread_lock.acquire(blocking=False):
+        raise BackupError(f"Another cirro backup command is working on {root}; try again when it finishes")
+    try:
+        with _process_lock(lock_path, root):
+            yield
+    finally:
+        thread_lock.release()
+
+
+@contextmanager
+def _process_lock(lock_path: Path, root: Path) -> Iterator[None]:
     try:
         fd = _open_lock(lock_path)
     except OSError as err:
