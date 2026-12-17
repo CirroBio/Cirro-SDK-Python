@@ -123,3 +123,66 @@ def create(path, project, name, data_type, description, include_hidden, threads)
 def verify(path):
     engine = _engine()
     _report(_run(engine.verify, _run(_remote), path, say=click.echo))
+
+
+@backup.command(help='Delete local files whose checksum matches their copy in Cirro, one at a time. '
+                     'PATHS are files or folders inside one backed-up folder (default: the current folder).')
+@click.argument('paths', nargs=-1, type=click.Path(exists=True, path_type=Path))
+@click.option('--dry-run', is_flag=True, help='List the files that would be deleted, and stop')
+@click.option('--yes', is_flag=True, help="Don't ask for confirmation")
+def free(paths, dry_run, yes):
+    _engine()
+    from cirro.backup import free as freeing
+    remote = _run(_remote)
+    plan = _run(freeing.plan_free, remote, list(paths) or [Path('.')])
+    if not plan.files:
+        click.echo('No files here match Cirro yet: run `cirro backup verify` to check them')
+        return
+    for file_path in sorted(plan.files):
+        click.echo(f"  {file_path}")
+    click.echo(f"{len(plan.files):,} files, {bytes_to_human_readable(plan.size)}, are in dataset "
+               f"{plan.dataset['name']} ({plan.dataset['id']}), created by {plan.created_by}")
+    if dry_run:
+        return
+    click.echo(f"After this, Cirro holds the only copy of these files. Only {plan.created_by} or a project admin "
+               f"can delete the dataset there, and Cirro keeps a deleted dataset's files for "
+               f"{plan.retention_days} days before erasing them.")
+    if not yes:
+        click.confirm('Delete these files here?', abort=True)
+    result = _run(freeing.free, remote, plan, say=click.echo)
+    click.echo(f"Freed {bytes_to_human_readable(result.freed_bytes)} ({len(result.freed):,} files)")
+    _list_by_reason('kept', result.kept, freeing.KEPT_REASONS)
+
+
+@backup.command(help='Download freed files back into place. PATHS are files or folders inside one backed-up '
+                     'folder (default: the current folder). Missing files come back only when named one by one, '
+                     'or with --include-missing.')
+@click.argument('paths', nargs=-1, type=click.Path(path_type=Path))
+@click.option('--include-missing', is_flag=True, help='Also restore files deleted here without `free`')
+@click.option('--to', 'to', type=click.Path(file_okay=False, path_type=Path),
+              help='Put the files under this folder instead, with the same relative paths')
+@click.option('--dataset', 'dataset_id', help='Restore every file of this dataset under --to, without a backed-up '
+                                              'folder (for one that no longer exists)')
+@threads_option
+def restore(paths, include_missing, to, dataset_id, threads):
+    _engine()
+    from cirro.backup import restore as restoring
+    remote = _run(_remote, threads)
+    if dataset_id:
+        if not to or paths or include_missing:
+            raise click.UsageError('--dataset takes --to, and no PATHS or --include-missing')
+        result = _run(restoring.restore_dataset, remote, dataset_id, to, say=click.echo)
+    else:
+        result = _run(restoring.restore, remote, list(paths) or [Path('.')], include_missing=include_missing,
+                      to=to, say=click.echo)
+    click.echo(f"Restored {bytes_to_human_readable(result.restored_bytes)} ({len(result.restored):,} files)")
+    _list_by_reason('not restored', result.not_restored, restoring.NOT_RESTORED_REASONS)
+
+
+def _list_by_reason(label, paths_by_reason, reasons):
+    for reason, text in reasons.items():
+        paths = sorted(p for p, why in paths_by_reason.items() if why == reason)
+        if paths:
+            click.echo(f"{len(paths):,} files {label}, because {text}:")
+            for file_path in paths:
+                click.echo(f"  {file_path}")

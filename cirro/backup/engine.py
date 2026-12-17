@@ -94,6 +94,7 @@ def _check(remote: CirroRemote, root: Path, note: Note, fps: Dict[str, List[int]
 
 
 def file_states(scan: Scan, note: Note) -> Dict[str, str]:
+    """Each file's state. A backed-up file that is here but can't be read is in `scan.problems` instead."""
     states = {}
     for rel, fp in scan.files.items():
         entry = note.files.get(rel)
@@ -101,17 +102,31 @@ def file_states(scan: Scan, note: Note) -> Dict[str, str]:
     for rel in note.freed:
         states.setdefault(rel, 'freed')
     for rel in note.files:
-        states.setdefault(rel, 'missing')
+        if rel not in scan.problems:
+            states.setdefault(rel, 'missing')
     return states
 
 
 def _subpath(root: Path, path: Path) -> str:
-    sub = Path(path).resolve().relative_to(root).as_posix()
+    try:
+        sub = Path(path).resolve().relative_to(root).as_posix()
+    except ValueError:
+        raise BackupError(f"{path} isn't inside {root}")
     return '' if sub == '.' else sub
 
 
 def _under(rel: str, sub: str) -> bool:
     return not sub or rel == sub or rel.startswith(sub + '/')
+
+
+def subpaths(root: Path, paths: List[Path]) -> List[str]:
+    """Each of `paths` relative to the backed-up folder `root`; "" for the folder itself"""
+    return [_subpath(root, path) for path in paths]
+
+
+def selected(rel: str, subs: List[str]) -> bool:
+    """Whether the file `rel` is one of `subs` or inside one"""
+    return any(_under(rel, sub) for sub in subs)
 
 
 def folder_status(path: Path) -> FolderStatus:
@@ -216,6 +231,8 @@ def _start(remote: CirroRemote, folder: Path, project: str, name: str, data_type
            description: str, include_hidden: bool, say: Say) -> Note:
     """Create the dataset for a new backup and write the note that lets its upload resume."""
     scan = scan_folder(folder, include_hidden)
+    if scan.nested_backups:
+        raise BackupError(f"{folder / scan.nested_backups[0]} inside {folder} is already backed up on its own")
     files = sorted(scan.files)
     if not files:
         raise BackupError(f"{folder} has no files to back up")
@@ -271,7 +288,7 @@ def _finish_upload(remote: CirroRemote, root: Path, note: Note, say: Say) -> Che
     for done in _check(remote, root, note, here, result):
         say(f"Checked {done:,} of {len(here):,} files")
     note.dataset.update(uploaded_at=datetime.now(timezone.utc).isoformat(timespec='seconds'),
-                        uploaded_by=_local_user())
+                        uploaded_by=local_user())
     note.pending = None
     write_note(root, note)
     return result
@@ -304,7 +321,7 @@ def _upload_rest(remote: CirroRemote, root: Path, note: Note, here: Dict[str, Li
         say(f"Uploaded {total - len(todo) + start + len(batch):,} of {total:,} files")
 
 
-def _local_user() -> str:
+def local_user() -> str:
     try:
         return getpass.getuser()
     except (KeyError, OSError):  # a container's user may have no name
@@ -333,7 +350,8 @@ def verify(remote: CirroRemote, path: Path, say: Say = print) -> CheckResult:
         result = CheckResult(
             root=root,
             dataset_id=dataset_id,
-            missing=sorted(p for p in backed_up if p not in scan.files and p not in note.freed),
+            missing=sorted(p for p in backed_up
+                           if p not in scan.files and p not in note.freed and p not in scan.problems),
             new=sum(1 for p in scan.files if p not in note.files and _under(p, sub))
         )
         say(f"Checking {len(here):,} files against Cirro")

@@ -15,7 +15,7 @@ from botocore.exceptions import ClientError
 from cirro_api_client.v1.models import Status
 from click.testing import CliRunner
 
-from cirro.backup import engine
+from cirro.backup import engine, free as freeing, restore as restoring
 from cirro.backup.note import BackupError, NOTE_VERSION, locked, read_note, write_note
 from cirro.backup.remote import GENERIC_DATA_TYPE, CirroRemote, NotInCirro
 from cirro.backup.scan import LOCK_NAME, NOTE_NAME, scan_folder
@@ -99,6 +99,26 @@ class FakeRemote:
     def dataset_status(self, project_id, dataset_id):
         status = self.datasets[dataset_id]['status']
         return None if status == Status.DELETED else status
+
+    def dataset_creator(self, project_id, dataset_id):
+        return 'creator@example.org'
+
+    def retention_days(self, project_id):
+        return 7
+
+    def find_dataset(self, dataset_id):
+        return self.datasets[dataset_id]['project'], self.dataset_status(None, dataset_id)
+
+    def list_files(self, project_id, dataset_id):
+        return {rel: (self.store / dataset_id / rel).stat().st_size for rel in self.datasets[dataset_id]['checksums']}
+
+    def download(self, project_id, dataset_id, files, folder):
+        downloaded = {}
+        for rel in files:
+            downloaded[rel] = Path(folder, rel)
+            downloaded[rel].parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(self.store / dataset_id / rel, downloaded[rel])
+        return downloaded
 
     def checksum(self, project_id, dataset_id, path):
         if path not in self.datasets[dataset_id]['checksums']:
@@ -541,3 +561,217 @@ class TestCirroRemote(BackupTestCase):
                                  (Status.DELETE, None), (Status.DELETING, None), (Status.DELETED, None)):
             cirro.datasets.get.return_value = SimpleNamespace(status=status)
             self.assertEqual(remote.dataset_status(PROJECT[0], 'ds-0'), expected)
+
+
+class SpaceTestCase(BackupTestCase):
+    def setUp(self):
+        super().setUp()
+        self.write('a.txt', 'alpha')
+        self.write('sub/b.txt', 'beta')
+        self.write('sub/deeper/c.txt', 'gamma')
+        self.create()
+
+    def free(self, *paths):
+        plan = freeing.plan_free(self.remote, [self.folder / p for p in paths] or [self.folder])
+        return freeing.free(self.remote, plan, say=self.say)
+
+    def restore(self, *paths, **kwargs):
+        return restoring.restore(self.remote, [self.folder / p for p in paths] or [self.folder], say=self.say,
+                                 **kwargs)
+
+
+class TestFree(SpaceTestCase):
+    def test_frees_synced_files_and_records_them(self):
+        (self.folder / 'a.txt').chmod(0o640)
+        engine.verify(self.remote, self.folder, say=self.say)  # a new mode is a new fingerprint
+        result = self.free()
+
+        self.assertEqual(sorted(result.freed), ['a.txt', 'sub/b.txt', 'sub/deeper/c.txt'])
+        self.assertEqual(result.freed_bytes, 14)
+        self.assertEqual(sorted(os.listdir(self.folder)), sorted([LOCK_NAME, NOTE_NAME]))
+        freed = read_note(self.folder).freed['a.txt']
+        self.assertEqual((freed['size'], freed['mode'], freed['gid']), (5, 0o640, os.getgid()))
+        self.assertEqual(freed['freed_by'], engine.local_user())
+        self.assertEqual(set(self.states().values()), {'freed'})
+
+    def test_only_synced_files_under_the_paths_given(self):
+        self.write('sub/b.txt', 'edited')
+        self.write('sub/new.txt', 'new')
+        result = self.free('sub')
+        self.assertEqual(result.freed, ['sub/deeper/c.txt'])
+        self.assertEqual(self.states(), {'a.txt': 'synced', 'sub/b.txt': 'changed', 'sub/new.txt': 'new',
+                                         'sub/deeper/c.txt': 'freed'})
+
+    def test_needs_a_finished_dataset(self):
+        self.remote.datasets['ds-0']['status'] = Status.FAILED
+        with self.assertRaisesRegex(BackupError, 'FAILED in Cirro'):
+            self.free()
+        self.remote.delete('ds-0')
+        with self.assertRaisesRegex(BackupError, 'was deleted in Cirro'):
+            self.free()
+        self.assertTrue((self.folder / 'a.txt').exists())
+
+    def test_each_file_is_checked_again_when_it_is_deleted(self):
+        plan = freeing.plan_free(self.remote, [self.folder])
+        self.write('a.txt', 'edited after the plan')
+        self.remote.datasets['ds-0']['checksums']['sub/b.txt'] = 'AAAAAAAAAAA='
+        del self.remote.datasets['ds-0']['checksums']['sub/deeper/c.txt']
+
+        result = freeing.free(self.remote, plan, say=self.say)
+
+        self.assertEqual(result.freed, [])
+        self.assertEqual(result.kept, {'a.txt': 'changed', 'sub/b.txt': 'differs', 'sub/deeper/c.txt': 'absent'})
+        self.assertEqual(sorted(scan_folder(self.folder).files), ['a.txt', 'sub/b.txt', 'sub/deeper/c.txt'])
+
+    def test_free_file_keeps_links_and_files_edited_while_hashing(self):
+        path = self.folder / 'a.txt'
+        fp = scan_folder(self.folder).files['a.txt']
+        good = ('CRC64NVME', get_checksum(path, 'CRC64NVME'))
+
+        os.link(path, self.folder / 'a-again.txt')
+        self.assertEqual(freeing.free_file(path, engine.fingerprint(path.stat()), lambda: good), 'hard_link')
+        (self.folder / 'a-again.txt').unlink()
+
+        (self.folder / 'pointer.txt').symlink_to(path)
+        self.assertEqual(freeing.free_file(self.folder / 'pointer.txt', fp, lambda: good), 'link')
+
+        def edit_while_hashing(file_path, algorithm):
+            checksum = get_checksum(file_path, algorithm)
+            file_path.write_text('alpha, edited')
+            return checksum
+        fp = engine.fingerprint(path.stat())
+        with patch.object(engine, 'get_checksum', edit_while_hashing):
+            self.assertEqual(freeing.free_file(path, fp, lambda: good), 'changed')
+        self.assertTrue(path.exists())
+
+    def test_cli_asks_first_and_says_who_can_delete_the_dataset(self):
+        def invoke(*args, answer=None):
+            with patch('cirro.cli.backup._remote', return_value=self.remote):
+                return CliRunner().invoke(run, ['backup', 'free', str(self.folder), *args], input=answer)
+
+        result = invoke('--dry-run')
+        self.assertIn('3 files, 14.00 B, are in dataset run1 (ds-0), created by creator@example.org', result.output)
+        self.assertNotIn('Delete these files', result.output)
+
+        result = invoke(answer='n\n')
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn('Only creator@example.org or a project admin', result.output)
+        self.assertIn('for 7 days', result.output)
+        self.assertEqual(set(self.states().values()), {'synced'})
+
+        result = invoke('--yes')
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn('Freed 14.00 B (3 files)', result.output)
+
+
+class TestRestore(SpaceTestCase):
+    def test_puts_freed_files_back_with_their_mode(self):
+        (self.folder / 'a.txt').chmod(0o640)
+        engine.verify(self.remote, self.folder, say=self.say)
+        self.free()
+
+        result = self.restore()
+
+        self.assertEqual(sorted(result.restored), ['a.txt', 'sub/b.txt', 'sub/deeper/c.txt'])
+        self.assertEqual((self.folder / 'sub/deeper/c.txt').read_text(), 'gamma')
+        self.assertEqual(stat.S_IMODE((self.folder / 'a.txt').stat().st_mode), 0o640)
+        self.assertEqual(read_note(self.folder).freed, {})
+        self.assertEqual(set(self.states().values()), {'synced'})
+        self.assertFalse(list(self.folder.glob(restoring.DOWNLOAD_FOLDER_PREFIX + '*')))
+
+    def test_missing_files_only_when_named_or_asked_for(self):
+        (self.folder / 'a.txt').unlink()
+        (self.folder / 'sub/b.txt').unlink()
+        self.assertEqual(self.restore().restored, [])
+        self.assertEqual(self.restore('a.txt').restored, ['a.txt'])
+        self.assertEqual(self.restore(include_missing=True).restored, ['sub/b.txt'])
+
+    def test_never_overwrites_or_follows_a_link_outside(self):
+        self.free()
+        destination = Path(self._tmp.name, 'copy')
+        destination.mkdir()
+        (destination / 'a.txt').write_text('a new file in the old place')
+        outside = Path(self._tmp.name, 'elsewhere')
+        outside.mkdir()
+        (destination / 'sub').symlink_to(outside)
+
+        result = self.restore(to=destination)
+
+        self.assertEqual(result.restored, [])
+        self.assertEqual(result.not_restored, {'a.txt': 'exists', 'sub/b.txt': 'outside',
+                                               'sub/deeper/c.txt': 'outside'})
+        self.assertEqual((destination / 'a.txt').read_text(), 'a new file in the old place')
+        self.assertEqual(os.listdir(outside), [])
+
+    def test_a_download_that_does_not_match_is_not_kept(self):
+        self.free('a.txt')
+        (self.remote.store / 'ds-0' / 'a.txt').write_text('corrupted')
+        result = self.restore()
+        self.assertEqual(result.not_restored, {'a.txt': 'differs'})
+        self.assertFalse((self.folder / 'a.txt').exists())
+        self.assertEqual(self.states()['a.txt'], 'freed')
+
+    def test_checks_for_room_first(self):
+        self.free()
+        with patch('shutil.disk_usage', return_value=SimpleNamespace(free=10)):
+            with self.assertRaisesRegex(BackupError, 'needs 14 bytes'):
+                self.restore()
+        self.assertEqual(set(self.states().values()), {'freed'})
+
+    def test_to_another_folder_leaves_the_backup_as_it_was(self):
+        self.free()
+        elsewhere = Path(self._tmp.name, 'copy')
+        self.restore(to=elsewhere)
+        self.assertEqual(sorted(scan_folder(elsewhere).files), ['a.txt', 'sub/b.txt', 'sub/deeper/c.txt'])
+        self.assertEqual(set(self.states().values()), {'freed'})
+
+    def test_a_dataset_without_its_folder(self):
+        shutil.rmtree(self.folder)
+        elsewhere = Path(self._tmp.name, 'rebuilt')
+        with patch('cirro.cli.backup._remote', return_value=self.remote):
+            result = CliRunner().invoke(run, ['backup', 'restore', '--dataset', 'ds-0', '--to', str(elsewhere)])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn('Restored 14.00 B (3 files)', result.output)
+        self.assertEqual((elsewhere / 'sub/b.txt').read_text(), 'beta')
+
+
+class TestBeforeFreeing(BackupTestCase):
+    def test_two_threads_cant_both_hold_the_lock(self):
+        with locked(self.folder):
+            with self.assertRaisesRegex(BackupError, 'Another cirro backup command'):
+                with locked(self.folder):
+                    pass
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can read any file')
+    def test_an_unreadable_file_is_not_missing(self):
+        self.write('a.txt', 'a')
+        self.create()
+        (self.folder / 'a.txt').chmod(0)
+        try:
+            status = engine.folder_status(self.folder)
+            self.assertEqual((status.states, status.problems), ({}, {'a.txt': 'unreadable'}))
+            self.assertEqual(engine.verify(self.remote, self.folder, say=self.say).missing, [])
+        finally:
+            (self.folder / 'a.txt').chmod(0o644)
+
+    def test_a_folder_holding_a_backup_is_refused(self):
+        self.write('inner/a.txt', 'a')
+        engine.create(self.remote, self.folder / 'inner', project='Genomics', say=self.say)
+        self.write('b.txt', 'b')
+        with self.assertRaisesRegex(BackupError, 'inner inside .* is already backed up on its own'):
+            self.create()
+
+
+class TestCirroRemoteDownload(BackupTestCase):
+    def test_downloads_go_under_the_folder_by_their_backed_up_paths(self):
+        cirro = MagicMock()
+        cirro.datasets.get.return_value = SimpleNamespace(s3='s3://bucket/datasets/ds-0')
+        with patch('cirro.backup.remote.S3Client') as s3_client:
+            remote = CirroRemote(cirro, threads=1)
+            got = remote.download(PROJECT[0], 'ds-0', ['a.txt', 'sub dir/b.txt'], self.folder)
+
+        calls = s3_client.return_value.download_file.call_args_list
+        keys = {call.kwargs['key']: call.kwargs['local_path'] for call in calls}
+        self.assertEqual(keys, {'datasets/ds-0/data/a.txt': self.folder / 'a.txt',
+                                'datasets/ds-0/data/sub dir/b.txt': self.folder / 'sub dir/b.txt'})
+        self.assertEqual(got, {'a.txt': self.folder / 'a.txt', 'sub dir/b.txt': self.folder / 'sub dir/b.txt'})
