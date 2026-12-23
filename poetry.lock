@@ -779,14 +779,14 @@ files = [
 
 [[package]]
 name = "cirro-api-client"
-version = "1.9.1"
+version = "1.10.0"
 description = "A client library for accessing Cirro"
 optional = false
 python-versions = "<4.0,>=3.11"
 groups = ["main"]
 files = [
-    {file = "cirro_api_client-1.9.1-py3-none-any.whl", hash = "sha256:f439dc9d1afa7ae04ddf4dca8b836ecd9826a5a95616135938319cd72dc507a3"},
-    {file = "cirro_api_client-1.9.1.tar.gz", hash = "sha256:63b0b8f73c7989bff264c5e0cdc35308f3c21472aa19a9d81e450f85bb01f78b"},
+    {file = "cirro_api_client-1.10.0-py3-none-any.whl", hash = "sha256:5dce8ad12bad40906f62c265a137c1519a8c9f1e51ca6246fc74d9a94f79d33c"},
+    {file = "cirro_api_client-1.10.0.tar.gz", hash = "sha256:038bb62d9de182937d039b70144663405873875c2cca52f2903f9bec6fbb3e9b"},
 ]
 
 [package.dependencies]
@@ -1131,9 +1131,10 @@ ubiquerg = ">=0.5.2"
 name = "filelock"
 version = "4.3.0"
 description = "A platform independent file lock."
-optional = false
+optional = true
 python-versions = ">=3.11"
 groups = ["main"]
+markers = "extra == \"nextflow\""
 files = [
     {file = "filelock-4.3.0-py3-none-any.whl", hash = "sha256:f933f39f7e01249a4a49b9abab30edc6d4b874624c3de5dd0b0d137aa8adb979"},
     {file = "filelock-4.3.0.tar.gz", hash = "sha256:143407310acf479e82d88068e3b9a6486f45fb410c0ed8729fe7359eaabeb6f1"},
@@ -4661,4 +4662,4 @@ wdl = ["miniwdl"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">3.11.0,<4.0"
-content-hash = "209e875fe361bcd9973b7a31af6c4375bc354da946b397f0c014ab352409c104"
+content-hash = "7f6365551b58b13a92b0309966217f4361f247b715ee2a462176cc90e44fc7f6"

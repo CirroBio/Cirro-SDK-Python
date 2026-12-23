@@ -2,10 +2,11 @@ from typing import List
 
 from cirro_api_client.v1.api.sheets import get_sheets, get_sheet, create_sheet, update_sheet, delete_sheet, \
     query_sheet_data, query_data, insert_sheet_data, update_sheet_data, delete_sheet_data, \
-    refresh_view, trigger_ingest, get_jobs
+    refresh_view, trigger_ingest, get_jobs, get_job
 from cirro_api_client.v1.models import Sheet, SheetDetail, TableSheetInput, ViewSheetInput, CreateResponse, \
     SheetUpdateResponse, SheetDataRequest, SheetQueryRequest, SheetQueryResponse, SheetDataUpdateResponse, \
-    RowInsert, RowUpdate, InsertRowsRequest, UpdateRowsRequest, DeleteRowsRequest, SheetIngestRequest, SheetJob
+    RowInsert, RowKey, RowUpdate, InsertRowsRequest, UpdateRowsRequest, DeleteRowsRequest, SheetIngestRequest, \
+    SheetJob
 
 from cirro.services.base import BaseService
 
@@ -188,17 +189,61 @@ class SheetService(BaseService):
                                       body=DeleteRowsRequest(row_ids=row_ids),
                                       client=self._api_client)
 
-    def refresh_view(self, project_id: str, sheet_id: str) -> None:
+    def delete_rows_by_key(self,
+                           project_id: str,
+                           sheet_id: str,
+                           columns: List[str],
+                           keys: List[RowKey]) -> SheetDataUpdateResponse:
+        """
+        Delete every row whose values in the key columns equal one of the keys
+
+        One key can match any number of rows. Key values can't be null, so rows
+        whose key cell is empty are only deleted by `_row_id`, with `delete_rows`.
+        Values are converted to the column's type first, so on an integer column
+        a key of `1.7` matches `2`.
+
+        Args:
+            project_id (str): ID of the Project
+            sheet_id (str): ID of the Sheet
+            columns (list[str]): Names of the key columns (at most 10, no repeats)
+            keys (list[cirro_api_client.v1.models.RowKey]): Keys of the rows to delete (at most 10,000),
+                each with a value for exactly the key columns
+
+        ```python
+        from cirro_api_client.v1.models import RowKey, RowKeyValues
+        from cirro.cirro_client import CirroApi
+
+        cirro = CirroApi()
+        cirro.sheets.delete_rows_by_key(
+            project_id="project-id",
+            sheet_id="sheet-id",
+            columns=["icd_code"],
+            keys=[RowKey(values=RowKeyValues.from_dict({"icd_code": "G65"}))]
+        )
+        ```
+        """
+        return delete_sheet_data.sync(project_id=project_id,
+                                      sheet_id=sheet_id,
+                                      body=DeleteRowsRequest(columns=columns, keys=keys),
+                                      client=self._api_client)
+
+    def refresh_view(self, project_id: str, sheet_id: str) -> CreateResponse:
         """
         Re-materialize a view sheet
+
+        Returns the ID of the refresh job, to follow with `get_job`. The ID is
+        `None` for a virtual view, which is refreshed by the time this returns.
 
         Args:
             project_id (str): ID of the Project
             sheet_id (str): ID of the Sheet
         """
-        refresh_view.sync_detailed(project_id=project_id, sheet_id=sheet_id, client=self._api_client)
+        # The client's .sync() turns a 404 into None, which would hide that no job was started
+        return refresh_view.sync_detailed(project_id=project_id,
+                                          sheet_id=sheet_id,
+                                          client=self._api_client).parsed
 
-    def trigger_ingest(self, project_id: str, sheet_id: str, request: SheetIngestRequest) -> None:
+    def trigger_ingest(self, project_id: str, sheet_id: str, request: SheetIngestRequest) -> CreateResponse:
         """
         Ingest a file that has been staged to the sheet's upload path
 
@@ -206,6 +251,9 @@ class SheetService(BaseService):
         which is the only prefix the sheets IAM role can read. `staging_upload_path`
         on the sheet's detail gives the location to write to; put the file there
         with `cirro.file.upload_files` before calling this.
+
+        The file is ingested in the background. Returns the ID of the ingest
+        job, to follow with `get_job`.
 
         Args:
             project_id (str): ID of the Project
@@ -220,10 +268,11 @@ class SheetService(BaseService):
         print(sheet.staging_upload_path)  # where the file has to land
         ```
         """
-        trigger_ingest.sync_detailed(project_id=project_id,
-                                     sheet_id=sheet_id,
-                                     body=request,
-                                     client=self._api_client)
+        # The client's .sync() turns a 404 into None, which would hide that no job was started
+        return trigger_ingest.sync_detailed(project_id=project_id,
+                                            sheet_id=sheet_id,
+                                            body=request,
+                                            client=self._api_client).parsed
 
     def list_jobs(self, project_id: str, sheet_id: str) -> List[SheetJob]:
         """
@@ -234,3 +283,14 @@ class SheetService(BaseService):
             sheet_id (str): ID of the Sheet
         """
         return get_jobs.sync(project_id=project_id, sheet_id=sheet_id, client=self._api_client)
+
+    def get_job(self, project_id: str, sheet_id: str, job_id: str) -> SheetJob:
+        """
+        Get one of a sheet's jobs, such as the one `trigger_ingest` or `refresh_view` returned
+
+        Args:
+            project_id (str): ID of the Project
+            sheet_id (str): ID of the Sheet
+            job_id (str): ID of the job
+        """
+        return get_job.sync(project_id=project_id, sheet_id=sheet_id, job_id=job_id, client=self._api_client)

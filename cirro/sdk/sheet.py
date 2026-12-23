@@ -3,14 +3,14 @@ from typing import Callable, Dict, List, Optional, TYPE_CHECKING, Union
 if TYPE_CHECKING:
     from pandas import DataFrame
 
-from cirro_api_client.v1.models import ColumnDef, RowInsert, RowInsertValues, RowUpdate, RowUpdateValues, Sheet, \
-    SheetDataRequest, SheetDetail, SheetJob, SheetQueryResponse, SheetSort, SheetType, SqlSortOrder, Status, \
-    TableSheetInput, Tag, ViewSheetInput
+from cirro_api_client.v1.models import ColumnDef, RowInsert, RowInsertValues, RowKey, RowKeyValues, RowUpdate, \
+    RowUpdateValues, Sheet, SheetDataRequest, SheetDataUpdateResponse, SheetDetail, SheetJob, SheetQueryResponse, \
+    SheetSort, SheetType, SqlSortOrder, Status, TableSheetInput, Tag, ViewSheetInput
 from cirro_api_client.v1.types import UNSET, Unset
 
 from cirro.cirro_client import CirroApi
 from cirro.sdk.asset import DataPortalAssets, DataPortalAsset
-from cirro.sdk.exceptions import DataPortalInputError
+from cirro.sdk.exceptions import DataPortalAssetNotFound, DataPortalInputError
 
 # The API limits the size of a response rather than its row count, so a page
 # much wider than this can come back as a 502.
@@ -82,6 +82,11 @@ class DataPortalSheet(DataPortalAsset):
         if not isinstance(self._data, SheetDetail):
             self._data = self._client.sheets.get(project_id=self.project_id, sheet_id=self.id)
         return self._data
+
+    def _rows_affected(self, response: Optional[SheetDataUpdateResponse]) -> int:
+        if response is None:
+            raise DataPortalAssetNotFound(f'Sheet with ID {self.id} not found')
+        return response.rows_affected
 
     @property
     def id(self) -> str:
@@ -214,7 +219,7 @@ class DataPortalSheet(DataPortalAsset):
             sheet_id=self.id,
             rows=[RowInsert(values=RowInsertValues.from_dict(row)) for row in rows]
         )
-        return response.rows_affected
+        return self._rows_affected(response)
 
     def update_rows(self, rows: Dict[int, dict]) -> int:
         """
@@ -245,7 +250,7 @@ class DataPortalSheet(DataPortalAsset):
                 for row_id, values in rows.items()
             ]
         )
-        return response.rows_affected
+        return self._rows_affected(response)
 
     def delete_rows(self, row_ids: List[int]) -> int:
         """
@@ -265,7 +270,40 @@ class DataPortalSheet(DataPortalAsset):
             sheet_id=self.id,
             row_ids=row_ids
         )
-        return response.rows_affected
+        return self._rows_affected(response)
+
+    def delete_rows_by_key(self, columns: List[str], keys: List[dict]) -> int:
+        """
+        Remove every row whose values in the key columns equal one of the keys.
+
+        One key can match any number of rows. Key values can't be null, so rows
+        whose key cell is empty are only deleted by `_row_id`, with `delete_rows`.
+        Values are converted to the column's type first, so on an integer column
+        a key of `1.7` matches `2`.
+
+        Args:
+            columns (List[str]): Names of the key columns (at most 10, no repeats)
+            keys (List[dict]): Each key as a mapping of column name to value,
+                for exactly the key columns (at most 10,000)
+
+        Returns:
+            Number of rows deleted
+
+        Example:
+        ```python
+        sheet.delete_rows_by_key(["icd_code"], [{"icd_code": "G65"}, {"icd_code": "A01"}])
+        ```
+        """
+        if not columns or not keys:
+            raise DataPortalInputError("Must provide at least one key column and one key to delete")
+
+        response = self._client.sheets.delete_rows_by_key(
+            project_id=self.project_id,
+            sheet_id=self.id,
+            columns=columns,
+            keys=[RowKey(values=RowKeyValues.from_dict(key)) for key in keys]
+        )
+        return self._rows_affected(response)
 
     def update(self,
                name: str = None,
@@ -320,9 +358,13 @@ class DataPortalSheet(DataPortalAsset):
         """
         self._client.sheets.delete(project_id=self.project_id, sheet_id=self.id)
 
-    def refresh(self) -> None:
+    def refresh(self) -> Optional[str]:
         """
         Re-materialize a VIEW sheet from its query.
+
+        Returns:
+            ID of the refresh job, to follow with `get_job`, or `None` for a
+            virtual view, which has no job.
 
         Raises:
             DataPortalInputError: if the sheet is a TABLE rather than a VIEW.
@@ -330,7 +372,7 @@ class DataPortalSheet(DataPortalAsset):
         if self.sheet_type != SheetType.VIEW:
             raise DataPortalInputError(f"Only VIEW sheets can be refreshed, '{self.name}' is a {self.sheet_type}")
 
-        self._client.sheets.refresh_view(project_id=self.project_id, sheet_id=self.id)
+        return self._client.sheets.refresh_view(project_id=self.project_id, sheet_id=self.id).id
 
     def list_jobs(self) -> List[SheetJob]:
         """
@@ -341,6 +383,24 @@ class DataPortalSheet(DataPortalAsset):
             `List[cirro_api_client.v1.models.SheetJob]`
         """
         return self._client.sheets.list_jobs(project_id=self.project_id, sheet_id=self.id)
+
+    def get_job(self, job_id: str) -> SheetJob:
+        """
+        Get one of the sheet's jobs, such as the one `refresh` returned.
+
+        Args:
+            job_id (str): ID of the job
+
+        Returns:
+            `cirro_api_client.v1.models.SheetJob`
+
+        Raises:
+            DataPortalAssetNotFound: if the sheet has no job with this ID.
+        """
+        job = self._client.sheets.get_job(project_id=self.project_id, sheet_id=self.id, job_id=job_id)
+        if job is None:
+            raise DataPortalAssetNotFound(f'Job with ID {job_id} not found')
+        return job
 
 
 class DataPortalSheets(DataPortalAssets[DataPortalSheet]):
