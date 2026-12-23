@@ -1,13 +1,18 @@
+import json
 import unittest
 from unittest.mock import Mock
 
-from cirro_api_client.v1.models import ColumnDataType, ColumnDef, CreateResponse, Project, QueryColumn, Sheet, \
-    SheetCreationMode, SheetDataUpdateResponse, SheetDetail, SheetQueryResponse, SheetUpdateResponse, \
-    SqlSortOrder, TableSheetInput, ViewSheetInput
+import httpx
+from cirro_api_client import CirroApiClient
+from cirro_api_client.v1.errors import NotFoundException
+from cirro_api_client.v1.models import ColumnDataType, ColumnDef, CreateResponse, FileDef, FileType, Project, \
+    QueryColumn, RowKey, RowKeyValues, Sheet, SheetCreationMode, SheetDataUpdateResponse, SheetDetail, \
+    SheetIngestRequest, SheetQueryResponse, SheetUpdateResponse, SqlSortOrder, Status, TableSheetInput, ViewSheetInput
 
-from cirro.sdk.exceptions import DataPortalInputError
+from cirro.sdk.exceptions import DataPortalAssetNotFound, DataPortalInputError
 from cirro.sdk.project import DataPortalProject
 from cirro.sdk.sheet import ROWS_PER_PAGE, DataPortalSheet
+from cirro.services import SheetService
 
 _PROJECT = {
     "id": "project-1",
@@ -242,7 +247,7 @@ class SheetRowWriteTest(unittest.TestCase):
 
     def setUp(self):
         self.client = Mock()
-        for method in ("insert_rows", "update_rows", "delete_rows"):
+        for method in ("insert_rows", "update_rows", "delete_rows", "delete_rows_by_key"):
             getattr(self.client.sheets, method).return_value = SheetDataUpdateResponse(rows_affected=2)
         self.sheet = _make_sheet(self.client)
 
@@ -269,11 +274,34 @@ class SheetRowWriteTest(unittest.TestCase):
         _, kwargs = self.client.sheets.delete_rows.call_args
         self.assertEqual([42, 43], kwargs["row_ids"])
 
+    def test_delete_rows_by_key_wraps_plain_dicts(self):
+        affected = self.sheet.delete_rows_by_key(["icd_code"], [{"icd_code": "G65"}, {"icd_code": "A01"}])
+
+        self.assertEqual(2, affected)
+        _, kwargs = self.client.sheets.delete_rows_by_key.call_args
+        self.assertEqual(["icd_code"], kwargs["columns"])
+        self.assertEqual([{"icd_code": "G65"}, {"icd_code": "A01"}],
+                         [key.values.to_dict() for key in kwargs["keys"]])
+
     def test_empty_writes_are_rejected(self):
         for write in (lambda: self.sheet.insert_rows([]),
                       lambda: self.sheet.update_rows({}),
-                      lambda: self.sheet.delete_rows([])):
+                      lambda: self.sheet.delete_rows([]),
+                      lambda: self.sheet.delete_rows_by_key(["icd_code"], []),
+                      lambda: self.sheet.delete_rows_by_key([], [{"icd_code": "G65"}])):
             with self.assertRaises(DataPortalInputError):
+                write()
+
+    def test_writes_to_a_missing_sheet_raise(self):
+        # The service returns None when the API answers 404
+        for method in ("insert_rows", "update_rows", "delete_rows", "delete_rows_by_key"):
+            getattr(self.client.sheets, method).return_value = None
+
+        for write in (lambda: self.sheet.insert_rows([{"icd_code": "G65"}]),
+                      lambda: self.sheet.update_rows({42: {"icd_code": "G65"}}),
+                      lambda: self.sheet.delete_rows([42]),
+                      lambda: self.sheet.delete_rows_by_key(["icd_code"], [{"icd_code": "G65"}])):
+            with self.assertRaises(DataPortalAssetNotFound):
                 write()
 
 
@@ -348,11 +376,21 @@ class SheetPropertyTest(unittest.TestCase):
 
     def test_refresh_materializes_a_view(self):
         client = Mock()
+        client.sheets.refresh_view.return_value = CreateResponse(id="job-1", message=None)
         sheet = _make_sheet(client, id="sheet-2", sheetType="VIEW")
 
-        sheet.refresh()
-
+        self.assertEqual("job-1", sheet.refresh())
         client.sheets.refresh_view.assert_called_once_with(project_id="project-1", sheet_id="sheet-2")
+
+        sheet.get_job("job-1")
+        client.sheets.get_job.assert_called_once_with(project_id="project-1", sheet_id="sheet-2", job_id="job-1")
+
+    def test_get_job_raises_when_the_job_is_missing(self):
+        client = Mock()
+        client.sheets.get_job.return_value = None
+
+        with self.assertRaises(DataPortalAssetNotFound):
+            _make_sheet(client).get_job("job-1")
 
     def test_virtual_view_reports_no_row_count(self):
         # A virtual view computes its rows on read, so the API sends no count
@@ -373,6 +411,75 @@ class SheetPropertyTest(unittest.TestCase):
         # the detail is kept, so a second read does not go back to the API
         self.assertEqual(["icd_code"], [column.name for column in sheet.columns])
         client.sheets.get.assert_called_once_with(project_id="project-1", sheet_id="sheet-1")
+
+
+class SheetServiceRequestTest(unittest.TestCase):
+    """The service's requests and responses, over a stand-in for the API."""
+
+    _INGEST = SheetIngestRequest(file_def=FileDef(file_type=FileType.PARQUET, storage_uri="s3://bucket/rows.parquet"))
+    _NOT_FOUND = {"statusCode": 404, "errorCode": "NOT_FOUND", "errorDetail": "not found", "errors": []}
+
+    def _service(self, status_code: int, body) -> SheetService:
+        self.requests = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            self.requests.append(request)
+            return httpx.Response(status_code, json=body)
+
+        return SheetService(CirroApiClient(base_url="https://api.test", auth_method=None,
+                                           httpx_args={"transport": httpx.MockTransport(respond)}))
+
+    def _sent(self):
+        request, = self.requests
+        return request.method, request.url.path, json.loads(request.content) if request.content else None
+
+    def test_trigger_ingest_returns_the_job_id(self):
+        # The API sends a null message with the ID
+        sheets = self._service(202, {"id": "job-1", "message": None})
+
+        self.assertEqual("job-1", sheets.trigger_ingest("project-1", "sheet-1", self._INGEST).id)
+        self.assertEqual(("POST", "/projects/project-1/sheets/sheet-1/ingest"), self._sent()[:2])
+
+    def test_refresh_view_returns_the_job_id(self):
+        self.assertEqual("job-1", self._service(202, {"id": "job-1", "message": None})
+                         .refresh_view("project-1", "sheet-1").id)
+        # A virtual view has no job
+        self.assertIsNone(self._service(202, {"id": None, "message": None})
+                          .refresh_view("project-1", "sheet-1").id)
+
+    def test_starting_a_job_on_a_missing_sheet_raises(self):
+        sheets = self._service(404, self._NOT_FOUND)
+
+        with self.assertRaises(NotFoundException):
+            sheets.trigger_ingest("project-1", "sheet-1", self._INGEST)
+        with self.assertRaises(NotFoundException):
+            sheets.refresh_view("project-1", "sheet-1")
+
+    def test_get_job(self):
+        sheets = self._service(200, {"id": "job-1", "sheetId": "sheet-1", "jobType": "INGEST", "status": "FAILED",
+                                     "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:01:00Z",
+                                     "errorMessage": "Column not found"})
+        job = sheets.get_job("project-1", "sheet-1", "job-1")
+
+        self.assertEqual((Status.FAILED, "Column not found"), (job.status, job.error_message))
+        self.assertEqual(("GET", "/projects/project-1/sheets/sheet-1/jobs/job-1", None), self._sent())
+
+    def test_delete_rows_by_key_sends_columns_and_keys(self):
+        sheets = self._service(200, {"rowsAffected": 3})
+        response = sheets.delete_rows_by_key(
+            "project-1", "sheet-1", columns=["sample_id", "visit"],
+            keys=[RowKey(values=RowKeyValues.from_dict({"sample_id": "S1", "visit": 1}))])
+
+        self.assertEqual(3, response.rows_affected)
+        self.assertEqual(("DELETE", "/projects/project-1/sheets/sheet-1/data",
+                          {"columns": ["sample_id", "visit"],
+                           "keys": [{"values": {"sample_id": "S1", "visit": 1}}]}), self._sent())
+
+    def test_delete_rows_sends_only_row_ids(self):
+        # The API rejects row IDs together with columns or keys
+        self._service(200, {"rowsAffected": 2}).delete_rows("project-1", "sheet-1", [42, 43])
+
+        self.assertEqual({"rowIds": [42, 43]}, self._sent()[2])
 
 
 if __name__ == '__main__':

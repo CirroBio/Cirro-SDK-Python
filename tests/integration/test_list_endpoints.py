@@ -145,4 +145,8 @@ def test_sheet_jobs(cirro: CirroApi, project_id: str):
     if not sheets:
         pytest.skip("Project has no sheets")
 
-    _call(cirro.sheets.list_jobs, project_id, sheets[0].id)
+    sheet_id = sheets[0].id
+    jobs = _call(cirro.sheets.list_jobs, project_id, sheet_id)
+    # Without jobs, listing them is still a pass
+    if jobs:
+        _check_details(jobs, lambda job: cirro.sheets.get_job(project_id, sheet_id, job.id))
